@@ -80,7 +80,10 @@ class CallRecordingService : Service() {
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val devices = audioManager.availableCommunicationDevices
-                    val speaker = devices.find { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    val speaker = devices.find { 
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || 
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE
+                    }
                     if (speaker != null) {
                         audioManager.setCommunicationDevice(speaker)
                     }
@@ -118,7 +121,7 @@ class CallRecordingService : Service() {
             override fun run() {
                 if (isRecording && enforcerCount < 15) {
                     enforcerCount++
-                    enableSpeakerphone(applicationContext)
+                    enableSpeakerphone(this@CallRecordingService)
                     speakerEnforcerHandler?.postDelayed(this, 1000)
                 }
             }
@@ -145,7 +148,7 @@ class CallRecordingService : Service() {
             val phone = intent.getStringExtra("phone") ?: ""
             if (filePath != null) {
                 startForegroundNotification(phone)
-                enableSpeakerphone(applicationContext)
+                enableSpeakerphone(this)
                 startSpeakerEnforcer()
                 startMediaRecorder(File(filePath))
             }
@@ -177,34 +180,57 @@ class CallRecordingService : Service() {
                 try { stop() } catch (e: Exception) {}
                 release()
             }
-            mediaRecorder = null
+        } catch (e: Exception) {}
+        mediaRecorder = null
 
-            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(applicationContext)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
+        // Candidate audio sources ordered by compatibility on Samsung OneUI & Xiaomi MIUI
+        val audioSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,   // 6: Priority on Samsung & Xiaomi to prevent AudioPolicyManager muting
+            MediaRecorder.AudioSource.MIC,                 // 1: Standard microphone (works on Vivo & speakerphone)
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,   // 7: VoIP & communication stream
+            MediaRecorder.AudioSource.DEFAULT              // 0: System default
+        )
+
+        for (source in audioSources) {
+            var recorder: MediaRecorder? = null
+            try {
+                // In Android 12+ (API 31+), passing 'this' (Service Context) is MANDATORY to bind the recording
+                // to FOREGROUND_SERVICE_TYPE_MICROPHONE; passing applicationContext caused AudioPolicyManager
+                // to treat the client as background and silence the stream on Samsung and Redmi!
+                recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    MediaRecorder(this)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaRecorder()
+                }
+
+                recorder.setAudioSource(source)
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                // Omit hardcoded setAudioSamplingRate / setAudioEncodingBitRate so the hardware HAL
+                // on Samsung / Qualcomm chips selects its native rate without throwing -38 (ENOSYS)
+                recorder.setOutputFile(outputFile.absolutePath)
+                recorder.prepare()
+                recorder.start()
+
+                mediaRecorder = recorder
+                isRecording = true
+                activeFile = outputFile
+                Log.d(TAG, "MediaRecorder started successfully with source: $source on ${Build.MANUFACTURER} ${Build.MODEL}")
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioSource $source failed on ${Build.MANUFACTURER} ${Build.MODEL}: ${e.message}")
+                try {
+                    recorder?.reset()
+                    recorder?.release()
+                } catch (rEx: Exception) {}
             }
-
-            // Standard MIC with speakerphone captures both speaker output (lead) and caller's voice
-            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
-            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            recorder.setAudioEncodingBitRate(128000)
-            recorder.setAudioSamplingRate(44100)
-            recorder.setOutputFile(outputFile.absolutePath)
-            recorder.prepare()
-            recorder.start()
-
-            mediaRecorder = recorder
-            isRecording = true
-            activeFile = outputFile
-        } catch (e: Exception) {
-            Log.e(TAG, "startMediaRecorder error: ${e.message}", e)
-            isRecording = false
-            mediaRecorder = null
-            activeFile = null
         }
+
+        Log.e(TAG, "All audio sources failed to start on ${Build.MANUFACTURER} ${Build.MODEL}")
+        isRecording = false
+        mediaRecorder = null
+        activeFile = null
     }
 
     private fun createNotificationChannel() {
@@ -224,7 +250,7 @@ class CallRecordingService : Service() {
 
     override fun onDestroy() {
         stopSpeakerEnforcer()
-        disableSpeakerphone(applicationContext)
+        disableSpeakerphone(this)
         instance = null
         try {
             mediaRecorder?.apply {
