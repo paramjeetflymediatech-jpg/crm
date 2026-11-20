@@ -219,9 +219,11 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
           hardwareRec = await findLatestCallRecording(callStartTimeRef.current, currentLead.phone);
         } catch (e) {}
 
-        if (hardwareRec || autoRecorded) {
+        // Prioritize autoRecorded: It is the fresh audio recorded during THIS exact call session!
+        const immediateRec = autoRecorded || hardwareRec;
+
+        if (immediateRec) {
           // 2-way recording ready immediately!
-          const immediateRec = hardwareRec || autoRecorded;
           setAttachedRecording(immediateRec);
           attachedRecordingRef.current = immediateRec;
           setScanNotification(`✅ 2-way recording captured: ${immediateRec.name}`);
@@ -236,7 +238,7 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
               retryHardwareRec = await findLatestCallRecording(callStartTimeRef.current, currentLead.phone);
             } catch (e) {}
 
-            const finalRec = retryHardwareRec || autoRecorded;
+            const finalRec = autoRecorded || retryHardwareRec;
             if (finalRec) {
               setAttachedRecording(finalRec);
               attachedRecordingRef.current = finalRec;
@@ -687,6 +689,8 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
         setTimeout(() => {
           setCallLogModalVisible(false);
           setActiveCallLead(null);
+          setAttachedRecording(null);
+          attachedRecordingRef.current = null;
         }, 1200);
       }
     } catch (err) {

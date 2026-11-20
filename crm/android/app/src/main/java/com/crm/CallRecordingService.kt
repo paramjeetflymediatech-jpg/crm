@@ -52,6 +52,7 @@ class CallRecordingService : Service() {
 
         fun stop(context: Context): File? {
             val file = activeFile
+            activeFile = null
             instance?.stopSpeakerEnforcer()
             disableSpeakerphone(context)
 

@@ -172,9 +172,9 @@ class CallRecordingModule(reactContext: ReactApplicationContext) :
     fun findRecentRecording(sinceTimestampMs: Double, phoneNumber: String?, promise: Promise) {
         Thread {
             try {
-                // Wide window: look back up to 45 minutes from sinceTimestampMs or now
-                val refTime = if (sinceTimestampMs > 1000000) sinceTimestampMs.toLong() else System.currentTimeMillis()
-                val minTimeMs = refTime - 45 * 60 * 1000
+                // Strict window: only search from when this exact call started (with 15s clock drift buffer)
+                val callStartTime = if (sinceTimestampMs > 1000000) sinceTimestampMs.toLong() else System.currentTimeMillis()
+                val minTimeMs = callStartTime - 15000
                 val candidates = mutableListOf<FileCandidate>()
                 val cleanPhone = phoneNumber?.replace("[^0-9]".toRegex(), "")?.takeLast(10) ?: ""
 
@@ -214,12 +214,9 @@ class CallRecordingModule(reactContext: ReactApplicationContext) :
 
                             val isPhoneMatch = cleanPhone.length >= 7 && name.contains(cleanPhone)
                             val isRecent = modTimeMs >= minTimeMs
-                            val isCallLike = name.contains("call", ignoreCase = true) ||
-                                            name.contains("rec", ignoreCase = true) ||
-                                            name.contains("voice", ignoreCase = true) ||
-                                            name.contains("audio", ignoreCase = true)
 
-                            if (size > 1024 && (isPhoneMatch || isRecent || isCallLike)) {
+                            // Only consider files created/modified during or after this call started
+                            if (size > 1024 && isRecent) {
                                 candidates.add(
                                     FileCandidate(
                                         uri = contentUri,
@@ -263,9 +260,8 @@ class CallRecordingModule(reactContext: ReactApplicationContext) :
                                 if (file.isFile && file.length() > 1024) {
                                     val ext = file.extension.lowercase()
                                     if (audioExtensions.contains(ext)) {
-                                        val isPhoneMatch = cleanPhone.length >= 7 && file.name.contains(cleanPhone)
                                         val isRecent = file.lastModified() >= minTimeMs
-                                        if (isPhoneMatch || isRecent) {
+                                        if (isRecent) {
                                             candidates.add(
                                                 FileCandidate(
                                                     uri = Uri.fromFile(file),
@@ -290,9 +286,18 @@ class CallRecordingModule(reactContext: ReactApplicationContext) :
                     return@Thread
                 }
 
-                // If any candidate matches the phone number, prioritize that!
-                val phoneMatch = if (cleanPhone.length >= 7) candidates.firstOrNull { it.name.contains(cleanPhone) } else null
-                val bestCandidate = phoneMatch ?: candidates.maxByOrNull { it.modTimeMs }!!
+                // If any candidate matches the phone number, prioritize the NEWEST matching one!
+                val phoneMatches = if (cleanPhone.length >= 7) {
+                    candidates.filter { it.name.contains(cleanPhone) }
+                } else {
+                    emptyList()
+                }
+
+                val bestCandidate = if (phoneMatches.isNotEmpty()) {
+                    phoneMatches.maxByOrNull { it.modTimeMs }!!
+                } else {
+                    candidates.maxByOrNull { it.modTimeMs }!!
+                }
 
                 val cached = copyUriToCache(bestCandidate.uri)
 
