@@ -1,7 +1,6 @@
 const { NextResponse } = require('next/server');
 const { Lead, LeadActivity, Notification, User, Company } = require('@/models');
 const { emitToCompany } = require('@/socket/socketServer');
-const { sendEmail } = require('@/emails/mailer');
 const crypto = require('crypto');
 
 require('dotenv').config();
@@ -237,41 +236,7 @@ async function processLeadgenEvent(body) {
           console.error('[FCM] Push setup error:', fcmErr);
         }
 
-        // 8. Email company admins, super admins, and company email
-        const recipientEmails = new Set();
-        if (company.email) recipientEmails.add(company.email);
-        users.filter(u => u.role === 'company_admin' || u.role === 'super_admin').forEach(u => {
-          if (u.email) recipientEmails.add(u.email);
-        });
-        if (recipientEmails.size === 0) {
-          const superAdmins = await User.findAll({ where: { role: 'super_admin', status: 'active' } });
-          superAdmins.forEach(sa => { if (sa.email) recipientEmails.add(sa.email); });
-        }
-
-        for (const targetEmail of recipientEmails) {
-          sendEmail({
-            to: targetEmail,
-            subject: `[CRM] New Facebook Lead: ${firstName} ${lastName}`,
-            text: `Hello,\n\nA new lead was submitted from your Facebook Lead Ad.\n\nName: ${firstName} ${lastName}\nEmail: ${leadEmail || 'N/A'}\nPhone: ${fields['phone_number'] || 'N/A'}\nForm: ${leadData.form_name || 'N/A'}\n\nLog in to follow up.`,
-            html: `
-              <p>Hello,</p>
-              <p>A new lead has been submitted from your Facebook Lead Ad.</p>
-              <table cellpadding="6" style="border-collapse:collapse; width:100%; font-size:14px;">
-                <tr><td style="font-weight:bold; color:#555;">Name</td><td>${firstName} ${lastName}</td></tr>
-                <tr><td style="font-weight:bold; color:#555;">Email</td><td>${leadEmail || 'N/A'}</td></tr>
-                <tr><td style="font-weight:bold; color:#555;">Phone</td><td>${fields['phone_number'] || 'N/A'}</td></tr>
-                <tr><td style="font-weight:bold; color:#555;">Form</td><td>${leadData.form_name || 'N/A'}</td></tr>
-                <tr><td style="font-weight:bold; color:#555;">Lead ID</td><td>${leadgen_id}</td></tr>
-              </table>
-              <p style="margin-top:16px;">
-                <a href="${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/leads/${newLead.id}" 
-                   style="background:#4f46e5;color:white;padding:10px 20px;border-radius:6px;text-decoration:none;font-weight:bold;">
-                  View Lead
-                </a>
-              </p>
-            `
-          }).catch(err => console.error('[Facebook Email] Send error:', err.message));
-        }
+        // Email notifications to registered company/admin emails are disabled.
 
         results.push({ leadgen_id, status: 'created', lead_id: newLead.id });
       } catch (innerError) {

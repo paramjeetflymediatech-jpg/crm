@@ -2,7 +2,6 @@ const { NextResponse } = require('next/server');
 const { Lead, Task, LeadActivity, Notification, User } = require('@/models');
 const { withApiAuth } = require('@/lib/apiGuard');
 const { createTaskSchema } = require('@/validations/schemas');
-const { sendEmail } = require('@/emails/mailer');
 const { emitToCompany } = require('@/socket/socketServer');
 
 async function postHandler(request, { params }) {
@@ -108,23 +107,7 @@ async function postHandler(request, { params }) {
         console.error('[FCM] Push setup error:', fcmErr);
       }
 
-      // Send Email Alert
-      await sendEmail({
-        to: assignee.email,
-        subject: `[CRM] New Task Assigned: ${taskData.title}`,
-        text: `Hello ${assignee.name},\n\nYou have been assigned a new task by ${user.name}.\n\nTask: ${taskData.title}\nDescription: ${taskData.description || 'No description'}\nDue Date: ${newTask.due_date}\n\nLead: ${lead.first_name} ${lead.last_name || ''}\n\nPlease check your CRM dashboard.`,
-        html: `
-          <p>Hello <strong>${assignee.name}</strong>,</p>
-          <p>You have been assigned a new task by <strong>${user.name}</strong>.</p>
-          <ul>
-            <li><strong>Task:</strong> ${taskData.title}</li>
-            <li><strong>Description:</strong> ${taskData.description || 'No description'}</li>
-            <li><strong>Due Date:</strong> ${newTask.due_date.toLocaleString()}</li>
-            <li><strong>Lead:</strong> ${lead.first_name} ${lead.last_name || ''}</li>
-          </ul>
-          <p><a href="${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/leads/${lead.id}">Click here to view Lead details</a></p>
-        `
-      });
+      // Email notifications to team members' registered emails are disabled.
     }
 
     const taskWithAssignee = {

@@ -1,7 +1,6 @@
 const { NextResponse } = require('next/server');
 const { Lead, LeadActivity, Notification, User } = require('@/models');
 const { withApiKey } = require('@/lib/apiGuard');
-const { sendEmail } = require('@/emails/mailer');
 const { emitToCompany } = require('@/socket/socketServer');
 
 /**
@@ -170,29 +169,7 @@ async function handler(request) {
       console.error('[FCM] Push setup error:', fcmErr);
     }
 
-    // 6. Send Email alerts to Company Admins
-    const admins = users.filter(u => u.role === 'company_admin');
-    for (const admin of admins) {
-      await sendEmail({
-        to: admin.email,
-        subject: `[CRM] New Lead: ${rawName}`,
-        text: `Hello ${admin.name},\n\nA new lead has been submitted to your CRM.\n\nName: ${rawName}\nEmail: ${leadEmail || 'N/A'}\nPhone: ${rawPhone || 'N/A'}\nSubject: ${rawSubject || 'N/A'}\nSource: ${source}\n\nField Submissions:\n${formattedMessage}\n\nPlease log in to follow up.`,
-        html: `
-          <p>Hello <strong>${admin.name}</strong>,</p>
-          <p>A new lead has been submitted from your website/contact form.</p>
-          <ul>
-            <li><strong>Name:</strong> ${rawName}</li>
-            <li><strong>Email:</strong> ${leadEmail || 'N/A'}</li>
-            <li><strong>Phone:</strong> ${rawPhone || 'N/A'}</li>
-            <li><strong>Source:</strong> ${source}</li>
-            <li><strong>Subject:</strong> ${rawSubject || 'N/A'}</li>
-          </ul>
-          <p><strong>Submitted Form Details:</strong></p>
-          <pre style="background: #f4f5f7; padding: 12px; border-radius: 6px; font-family: monospace; font-size: 13px; white-space: pre-wrap;">${formattedMessage}</pre>
-          <p><a href="${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/leads/${newLead.id}">Click here to view Lead details</a></p>
-        `
-      });
-    }
+    // Email notifications to registered company admin emails are disabled.
 
     return NextResponse.json({
       success: true,

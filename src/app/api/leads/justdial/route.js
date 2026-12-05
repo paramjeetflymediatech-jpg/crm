@@ -1,7 +1,6 @@
 const { NextResponse } = require('next/server');
 const { Lead, LeadActivity, Notification, User, Company } = require('@/models');
 const { emitToCompany } = require('@/socket/socketServer');
-const { sendEmail } = require('@/emails/mailer');
 
 /**
  * Authenticates company API key from:
@@ -293,30 +292,7 @@ async function processLead(company, payload) {
     console.error('[Justdial FCM] Push setup error:', fcmErr);
   }
 
-  // 14. Dispatch Email alerts to Company Admins
-  const admins = users.filter(u => u.role === 'company_admin');
-  for (const admin of admins) {
-    sendEmail({
-      to: admin.email,
-      subject: `[CRM] New Justdial Lead: ${rawName} (${category})`,
-      text: `Hello ${admin.name},\n\nA new lead has arrived from Justdial.\n\nName: ${rawName}\nPhone: ${phone || 'N/A'}\nEmail: ${email || 'N/A'}\nCategory: ${category}\nLocation: ${locationParts || 'N/A'}\n\nDetails:\n${formattedMessage}\n\nPlease log in to follow up.`,
-      html: `
-        <div style="font-family: sans-serif; color: #1e293b; max-width: 600px; margin: 0 auto; line-height: 1.5;">
-          <h2 style="color: #f97316; margin-bottom: 4px;">⚡ New Justdial Lead</h2>
-          <p style="margin-top: 0; color: #64748b; font-size: 14px;">A new customer enquiry was received via your Justdial integration.</p>
-          <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
-            <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; width: 140px;">Customer:</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${rawName}</td></tr>
-            <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">Phone:</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;"><a href="tel:${phone}" style="color: #4f46e5; text-decoration: none;">${phone || 'N/A'}</a></td></tr>
-            <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">Email:</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${email || 'N/A'}</td></tr>
-            <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">Category:</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${category}</td></tr>
-            <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">Location:</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${locationParts || 'N/A'}</td></tr>
-            <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">Priority:</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;"><span style="background: ${priority === 'High' ? '#fee2e2; color: #b91c1c' : '#fef3c7; color: #b45309'}; padding: 2px 8px; border-radius: 4px; font-weight: bold; font-size: 12px;">${priority}</span></td></tr>
-          </table>
-          <p><a href="${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/leads/${newLead.id}" style="display: inline-block; background: #4f46e5; color: #ffffff; padding: 10px 20px; border-radius: 6px; text-decoration: none; font-weight: bold; font-size: 14px;">View Lead in CRM →</a></p>
-        </div>
-      `
-    }).catch(err => console.error('[Justdial Email Alert Error]:', err));
-  }
+  // Email notifications to registered company admin emails are disabled.
 
   return newLead;
 }

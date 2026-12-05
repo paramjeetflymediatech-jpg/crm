@@ -1,6 +1,5 @@
 const { Op } = require('sequelize');
 const { Task, User, Lead, Notification } = require('../models');
-const { sendEmail } = require('../emails/mailer');
 const { emitToCompany } = require('../socket/socketServer');
 
 /**
@@ -74,13 +73,7 @@ async function runDailyFollowUpCron() {
         console.error('[FCM] Cron push setup error:', fcmErr);
       }
 
-      // 3. Send Email Alert
-      await sendEmail({
-        to: user.email,
-        subject: `[CRM] Follow-Up Reminder: ${task.title}`,
-        text: `Hello ${user.name},\n\nThis is a reminder that the task "${task.title}" is due today.\n\nDescription: ${task.description || 'No description'}\nDue Date: ${task.due_date}\n\nPlease check your CRM dashboard to complete it.`,
-        html: `<p>Hello <strong>${user.name}</strong>,</p><p>This is a reminder that the task <strong>"${task.title}"</strong> is due today.</p><p><strong>Description:</strong> ${task.description || 'No description'}<br/><strong>Due Date:</strong> ${task.due_date}</p><p><a href="${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/leads/${task.lead_id}">Click here to view Lead details</a></p>`
-      });
+      // Email notifications to team members' registered emails are disabled.
     }
   } catch (error) {
     console.error('[Cron] Error running daily follow-up cron:', error);
@@ -172,13 +165,7 @@ async function runHourlyOverdueCron() {
         console.error('[FCM] Cron push setup error:', fcmErr);
       }
 
-      // 3. Send Email Alert
-      await sendEmail({
-        to: user.email,
-        subject: `[CRM OVERDUE] Alert: ${task.title}`,
-        text: `Hello ${user.name},\n\nThe task "${task.title}" assigned to you is now OVERDUE.\n\nDescription: ${task.description || 'No description'}\nDue Date: ${task.due_date}\n\nPlease update or complete the task in the CRM.`,
-        html: `<p>Hello <strong>${user.name}</strong>,</p><p>The task <strong>"${task.title}"</strong> assigned to you is now <strong>OVERDUE</strong>.</p><p><strong>Description:</strong> ${task.description || 'No description'}<br/><strong>Due Date:</strong> ${task.due_date}</p><p><a href="${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/leads/${task.lead_id}">Click here to open Lead details</a></p>`
-      });
+      // Email notifications to team members' registered emails are disabled.
     }
   } catch (error) {
     console.error('[Cron] Error running hourly overdue cron:', error);
