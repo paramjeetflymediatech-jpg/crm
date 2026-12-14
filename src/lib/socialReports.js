@@ -264,12 +264,26 @@ async function getSocialDashboardData({ companyId, startDate = '', endDate = '',
     .sort((a, b) => a.report_month.localeCompare(b.report_month))
     .map(({ _contentGroups, ...rest }) => rest);
 
-  // If no posts yet for YouTube/FB/IG but account has channel-level total_views/likes, use account fallback if unfiltered
+  // Fallback to account-level total_views if post-level views are 0 when no date filter is applied
   if (!startDate && !endDate) {
+    const fbAccViews = sanitizedAccounts
+      .filter(a => a.is_active && a.platform === 'facebook')
+      .reduce((sum, a) => sum + a.total_views, 0);
+    if (fbAccViews > 0 && platformSummary.facebook.views === 0) {
+      platformSummary.facebook.views = fbAccViews;
+    }
+
+    const igAccViews = sanitizedAccounts
+      .filter(a => a.is_active && a.platform === 'instagram')
+      .reduce((sum, a) => sum + a.total_views, 0);
+    if (igAccViews > 0 && platformSummary.instagram.views === 0) {
+      platformSummary.instagram.views = igAccViews;
+    }
+
     const ytAccViews = sanitizedAccounts
       .filter(a => a.is_active && a.platform === 'youtube')
       .reduce((sum, a) => sum + a.total_views, 0);
-    if (ytAccViews > platformSummary.youtube.views && platformSummary.youtube.posts === 0) {
+    if (ytAccViews > platformSummary.youtube.views && (platformSummary.youtube.posts === 0 || platformSummary.youtube.views === 0)) {
       platformSummary.youtube.views = ytAccViews;
     }
   }

@@ -212,14 +212,29 @@ async function testFacebookConnection({ external_account_id, access_token }) {
   };
 }
 
-async function fetchFacebookPostViews(postId, accessToken) {
-  const metricsToTry = ['post_media_view', 'post_video_views', 'post_impressions'];
+async function fetchFacebookPostViews(postId, accessToken, targetVideoId = null) {
+  // 1. If attachment has a video ID, try direct video object fields (`views`) first (fast & works on Reels/Videos)
+  if (targetVideoId) {
+    try {
+      const vidUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(targetVideoId)}?fields=views&access_token=${encodeURIComponent(accessToken)}`;
+      const { ok, data } = await fetchJsonWithTimeout(vidUrl, {}, 6000);
+      if (ok && typeof data?.views === 'number') {
+        return { views: data.views, metricUsed: 'video.views' };
+      }
+    } catch {
+      // fall through to post insights
+    }
+  }
+
+  // 2. Try post insights metrics
+  const metricsToTry = ['post_video_views', 'post_media_view', 'post_impressions', 'post_impressions_unique'];
   for (const metric of metricsToTry) {
     try {
       const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(postId)}/insights?metric=${metric}&access_token=${encodeURIComponent(accessToken)}`;
-      const { ok, data } = await fetchJsonWithTimeout(url, {}, 8000);
+      const { ok, data } = await fetchJsonWithTimeout(url, {}, 6000);
       if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-        const val = data.data[0]?.values?.[0]?.value;
+        const entry = data.data[0];
+        const val = entry?.values?.[0]?.value ?? entry?.total_value?.value;
         if (typeof val === 'number') {
           return { views: val, metricUsed: metric };
         }
@@ -231,6 +246,47 @@ async function fetchFacebookPostViews(postId, accessToken) {
   return { views: null, metricUsed: null };
 }
 
+async function fetchFacebookPageVideosMap(pageId, accessToken) {
+  const videoViewsById = new Map();
+  const videoObjects = [];
+  try {
+    let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/videos?fields=${encodeURIComponent('id,views,title,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)')}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
+    let pages = 0;
+    while (nextUrl && pages < 10) {
+      const { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 10000);
+      if (!ok || data?.error || !Array.isArray(data?.data)) break;
+      for (const v of data.data) {
+        if (v.id) {
+          videoViewsById.set(String(v.id), Number(v.views || 0));
+          videoObjects.push(v);
+        }
+      }
+      nextUrl = data.paging?.next || null;
+      pages++;
+    }
+  } catch {
+    // Optional endpoint; fallback cleanly
+  }
+  return { videoViewsById, videoObjects };
+}
+
+async function fetchFacebookPageLevelViews(pageId, accessToken) {
+  for (const metric of ['page_media_view', 'page_views_total', 'page_impressions']) {
+    try {
+      const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/insights?metric=${metric}&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
+      const { ok, data } = await fetchJsonWithTimeout(url, {}, 6000);
+      if (ok && Array.isArray(data?.data) && data.data.length > 0) {
+        const values = data.data[0]?.values || [];
+        const latest = values[values.length - 1]?.value;
+        if (typeof latest === 'number' && latest > 0) return latest;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return 0;
+}
+
 async function syncFacebookAccount(account, { fullHistory = false } = {}) {
   const rawToken = (account.access_token || '').replace(/\s+/g, '');
   const pageId = (account.external_account_id || '').trim();
@@ -240,7 +296,7 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
 
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let posts = [];
-  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/posts?fields=${encodeURIComponent('id,message,created_time,permalink_url,full_picture,shares,comments.summary(true).limit(0),likes.summary(true).limit(0),attachments{media_type,type,url}')}&limit=50&access_token=${encodeURIComponent(token)}`;
+  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/posts?fields=${encodeURIComponent('id,message,created_time,permalink_url,full_picture,shares,comments.summary(true).limit(0),likes.summary(true).limit(0),attachments{media_type,type,url,target{id}}')}&limit=50&access_token=${encodeURIComponent(token)}`;
   let pagesFetched = 0;
 
   while (nextUrl && pagesFetched < maxPages) {
@@ -255,10 +311,15 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     pagesFetched++;
   }
 
+  // Fetch bulk video views from /{pageId}/videos (covers videos & reels in 1-2 fast calls)
+  const { videoViewsById, videoObjects } = await fetchFacebookPageVideosMap(pageId, token);
+
   const now = new Date();
   let totalPostViews = 0;
   let totalPostLikes = 0;
   let syncedCount = 0;
+  let insightLookups = 0;
+  const seenTargetVideoIds = new Set();
 
   for (const post of posts) {
     const publishedAt = new Date(post.created_time);
@@ -267,12 +328,20 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
 
     const attachment = post.attachments?.data?.[0] || {};
     const mediaTypeRaw = (attachment.media_type || attachment.type || 'post').toLowerCase();
-    const isVideo = mediaTypeRaw.includes('video') || mediaTypeRaw.includes('reel');
+    const targetId = attachment.target?.id ? String(attachment.target.id) : null;
+    if (targetId) seenTargetVideoIds.add(targetId);
+
+    const isVideo = mediaTypeRaw.includes('video') || mediaTypeRaw.includes('reel') || (targetId && videoViewsById.has(targetId));
 
     let viewsCount = 0;
     let isBanner = !isVideo;
-    if (isVideo) {
-      const insight = await fetchFacebookPostViews(post.id, token);
+
+    if (targetId && videoViewsById.has(targetId)) {
+      viewsCount = videoViewsById.get(targetId) || 0;
+      isBanner = false;
+    } else if (isVideo && insightLookups < 30) {
+      insightLookups++;
+      const insight = await fetchFacebookPostViews(post.id, token, targetId);
       if (insight.views !== null) {
         viewsCount = insight.views;
         isBanner = false;
@@ -303,11 +372,49 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
       comments_count: commentsCount,
       shares_count: sharesCount,
       is_banner: isBanner,
-      raw_metrics: { likesCount, commentsCount, sharesCount, viewsCount, mediaTypeRaw },
+      raw_metrics: { likesCount, commentsCount, sharesCount, viewsCount, mediaTypeRaw, targetId },
       last_synced_at: now
     });
     syncedCount++;
   }
+
+  // Upsert any standalone Facebook Videos/Reels not returned in /{pageId}/posts
+  for (const vid of videoObjects) {
+    if (seenTargetVideoIds.has(String(vid.id))) continue;
+    const publishedAt = new Date(vid.created_time);
+    const reportMonth = formatMonthKey(publishedAt);
+    if (!reportMonth) continue;
+
+    const viewsCount = Number(vid.views || 0);
+    const likesCount = Number(vid.likes?.summary?.total_count || 0);
+    const commentsCount = Number(vid.comments?.summary?.total_count || 0);
+    totalPostViews += viewsCount;
+    totalPostLikes += likesCount;
+
+    await upsertSocialPost({
+      company_id: account.company_id,
+      social_account_id: account.id,
+      platform: 'facebook',
+      external_post_id: `video_${vid.id}`,
+      post_url: vid.permalink_url ? (vid.permalink_url.startsWith('http') ? vid.permalink_url : `https://www.facebook.com${vid.permalink_url}`) : `https://www.facebook.com/${vid.id}`,
+      title: vid.title || (vid.description ? vid.description.slice(0, 140) : 'Facebook Video / Reel'),
+      caption: vid.description || null,
+      media_type: 'reel',
+      thumbnail_url: vid.picture || null,
+      published_at: publishedAt,
+      report_month: reportMonth,
+      likes_count: likesCount,
+      views_count: viewsCount,
+      comments_count: commentsCount,
+      shares_count: 0,
+      is_banner: false,
+      raw_metrics: { likesCount, commentsCount, viewsCount, fromVideosEdge: true },
+      last_synced_at: now
+    });
+    syncedCount++;
+  }
+
+  const finalPageViews = totalPostViews > 0 ? totalPostViews : await fetchFacebookPageLevelViews(pageId, token);
 
   await account.update({
     access_token: token,
@@ -316,7 +423,7 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     profile_picture_url: profile.profile_picture_url,
     followers_count: profile.followers_count,
     likes_count: profile.likes_count || totalPostLikes,
-    total_views: totalPostViews,
+    total_views: finalPageViews,
     posts_count: Math.max(syncedCount, account.posts_count || 0),
     status: 'connected',
     last_synced_at: now,
@@ -374,13 +481,14 @@ async function testInstagramConnection({ external_account_id, access_token }) {
 }
 
 async function fetchInstagramMediaViews(mediaId, accessToken) {
-  const metricsToTry = ['views', 'plays', 'impressions'];
+  const metricsToTry = ['views', 'plays', 'impressions', 'reach'];
   for (const metric of metricsToTry) {
     try {
       const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${metric}&access_token=${encodeURIComponent(accessToken)}`;
-      const { ok, data } = await fetchJsonWithTimeout(url, {}, 8000);
+      const { ok, data } = await fetchJsonWithTimeout(url, {}, 6000);
       if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-        const val = data.data[0]?.values?.[0]?.value;
+        const entry = data.data[0];
+        const val = entry?.values?.[0]?.value ?? entry?.total_value?.value;
         if (typeof val === 'number') {
           return { views: val, metricUsed: metric };
         }
@@ -392,6 +500,17 @@ async function fetchInstagramMediaViews(mediaId, accessToken) {
   return { views: null, metricUsed: null };
 }
 
+function extractInlineIgViews(item) {
+  const list = item?.insights?.data;
+  if (!Array.isArray(list)) return null;
+  for (const preferred of ['views', 'plays', 'impressions', 'reach']) {
+    const match = list.find((m) => m.name === preferred);
+    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
+    if (typeof val === 'number') return val;
+  }
+  return null;
+}
+
 async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   const token = (account.access_token || '').replace(/\s+/g, '');
   const igUserId = (account.external_account_id || '').trim();
@@ -400,11 +519,18 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
 
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let mediaItems = [];
-  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent('id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count')}&limit=50&access_token=${encodeURIComponent(token)}`;
+  const fieldsWithInsights = 'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach)';
+  const fieldsBasic = 'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count';
+  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent(fieldsWithInsights)}&limit=50&access_token=${encodeURIComponent(token)}`;
   let pagesFetched = 0;
 
   while (nextUrl && pagesFetched < maxPages) {
-    const { ok, status, data } = await fetchJsonWithTimeout(nextUrl);
+    let { ok, status, data } = await fetchJsonWithTimeout(nextUrl);
+    if ((!ok || data?.error) && pagesFetched === 0) {
+      // Fallback to basic fields if inline insights metric isn't supported for some items
+      const fallbackUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent(fieldsBasic)}&limit=50&access_token=${encodeURIComponent(token)}`;
+      ({ ok, status, data } = await fetchJsonWithTimeout(fallbackUrl));
+    }
     if (!ok || data.error) {
       throw classifyMetaError('instagram', status, data);
     }
@@ -419,6 +545,7 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   let totalViews = 0;
   let totalLikes = 0;
   let syncedCount = 0;
+  let fallbackLookups = 0;
 
   for (const item of mediaItems) {
     const publishedAt = new Date(item.timestamp);
@@ -430,7 +557,12 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
 
     let viewsCount = 0;
     let isBanner = !isVideoOrReel;
-    if (isVideoOrReel) {
+    const inlineViews = extractInlineIgViews(item);
+    if (inlineViews !== null) {
+      viewsCount = inlineViews;
+      if (viewsCount > 0 || isVideoOrReel) isBanner = false;
+    } else if (isVideoOrReel && fallbackLookups < 40) {
+      fallbackLookups++;
       const insight = await fetchInstagramMediaViews(item.id, token);
       if (insight.views !== null) {
         viewsCount = insight.views;
@@ -1055,6 +1187,12 @@ async function syncCompanySocialMedia(companyId, { accountId = null, platform = 
 
   const syncedAt = new Date();
   await company.update({ last_social_sync_at: syncedAt });
+
+  try {
+    emitToCompany(companyId, 'social_synced', { companyId, syncedAt });
+  } catch {
+    // Non-fatal if socket server is not initialized (e.g. CLI/script)
+  }
 
   const successes = results.filter(r => r.status === 'success').length;
   const failures = results.filter(r => r.status === 'failed').length;

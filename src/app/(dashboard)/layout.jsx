@@ -227,6 +227,10 @@ export default function DashboardLayout({ children }) {
       }, 8000);
     });
 
+    socketConnection.on('social_synced', (payload) => {
+      window.dispatchEvent(new CustomEvent('social-media-synced', { detail: payload }));
+    });
+
     return () => {
       socketConnection.disconnect();
     };

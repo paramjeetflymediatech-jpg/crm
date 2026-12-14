@@ -256,6 +256,15 @@ export default function SocialMediaPage() {
     return () => { cancelled = true; };
   }, [activeTab, fetchPostsPayload]);
 
+  useEffect(() => {
+    const onSocialSynced = () => {
+      loadDashboard();
+      if (activeTab === 'posts') loadPosts();
+    };
+    window.addEventListener('social-media-synced', onSocialSynced);
+    return () => window.removeEventListener('social-media-synced', onSocialSynced);
+  }, [loadDashboard, loadPosts, activeTab]);
+
   // Surface OAuth callback notifications from URL params
   useEffect(() => {
     if (typeof window === 'undefined') return;
