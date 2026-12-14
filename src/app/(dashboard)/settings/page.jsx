@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import Link from 'next/link';
 import { 
   Card, 
   CardHeader, 
@@ -1346,15 +1347,20 @@ export default function SettingsPage() {
                     )}
                   </div>
                 </CardContent>
-                <CardFooter className="border-t border-slate-100 pt-4 flex items-center gap-3">
-                  <Button type="submit" disabled={fbLoading} className="bg-blue-600 hover:bg-blue-500 text-white">
-                    {fbLoading ? 'Saving...' : 'Save Facebook Settings'}
-                  </Button>
-                  {fbSaved && (
-                    <span className="flex items-center gap-1.5 text-sm text-emerald-600 font-medium">
-                      <CheckCircle2 className="h-4 w-4" /> Saved!
-                    </span>
-                  )}
+                <CardFooter className="border-t border-slate-100 pt-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <Button type="submit" disabled={fbLoading} className="bg-blue-600 hover:bg-blue-500 text-white">
+                      {fbLoading ? 'Saving...' : 'Save Facebook Settings'}
+                    </Button>
+                    {fbSaved && (
+                      <span className="flex items-center gap-1.5 text-sm text-emerald-600 font-medium">
+                        <CheckCircle2 className="h-4 w-4" /> Saved!
+                      </span>
+                    )}
+                  </div>
+                  <Link href="/social-media?tab=integrations" className="text-xs font-medium text-indigo-600 hover:underline flex items-center gap-1">
+                    Manage Facebook, Instagram &amp; YouTube Analytics <ExternalLink className="h-3 w-3" />
+                  </Link>
                 </CardFooter>
               </form>
             </Card>

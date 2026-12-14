@@ -43,6 +43,15 @@ const Company = sequelize.define('Company', {
     type: DataTypes.TEXT,
     allowNull: true
   },
+  social_sync_interval: {
+    type: DataTypes.STRING(16),
+    defaultValue: '6h',
+    allowNull: false
+  },
+  last_social_sync_at: {
+    type: DataTypes.DATE,
+    allowNull: true
+  },
   subscription_plan: {
     type: DataTypes.STRING,
     defaultValue: 'free', // e.g. free, professional, enterprise

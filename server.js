@@ -12,7 +12,7 @@ require('dotenv').config();
 
 const { syncDatabase } = require('./src/models');
 const { setIo } = require('./src/socket/socketServer');
-const { runDailyFollowUpCron, runHourlyOverdueCron } = require('./src/cron/cronJobs');
+const { runDailyFollowUpCron, runHourlyOverdueCron, runSocialMediaSyncCron } = require('./src/cron/cronJobs');
 
 const port = parseInt(process.env.PORT, 10) || 3000;
 const dev = process.env.NODE_ENV !== 'production';
@@ -81,9 +81,10 @@ app.prepare().then(async () => {
     await runDailyFollowUpCron();
   });
 
-  // Run Hourly Overdue Task checks
+  // Run Hourly Overdue Task checks & Social Media Sync checks
   cron.schedule('0 * * * *', async () => {
     await runHourlyOverdueCron();
+    await runSocialMediaSyncCron();
   });
 
   console.log('Cron schedulers started.');

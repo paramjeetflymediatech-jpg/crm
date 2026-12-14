@@ -1,6 +1,7 @@
 const { Op } = require('sequelize');
 const { Task, User, Lead, Notification } = require('../models');
 const { emitToCompany } = require('../socket/socketServer');
+const { runDueSocialMediaSyncs } = require('../lib/socialSync');
 
 /**
  * Runs daily at 8 AM to remind users of tasks due today
@@ -172,7 +173,23 @@ async function runHourlyOverdueCron() {
   }
 }
 
+/**
+ * Runs hourly to synchronize social media accounts due per company schedule
+ */
+async function runSocialMediaSyncCron() {
+  console.log('[Cron] Running scheduled social media synchronization check...');
+  try {
+    const results = await runDueSocialMediaSyncs();
+    console.log(`[Cron] Social media sync checked/completed for ${results.length} company(s).`);
+    return results;
+  } catch (error) {
+    console.error('[Cron] Error running social media sync cron:', error);
+    return [];
+  }
+}
+
 module.exports = {
   runDailyFollowUpCron,
-  runHourlyOverdueCron
+  runHourlyOverdueCron,
+  runSocialMediaSyncCron
 };

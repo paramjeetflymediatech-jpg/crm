@@ -672,6 +672,52 @@ const openApiSpec = {
         },
         responses: { 200: { description: 'Company updated' } }
       }
+    },
+    '/api/social/dashboard': {
+      get: {
+        tags: ['Social Media'],
+        summary: 'Get social media analytics dashboard, monthly performance report, and sync alerts',
+        parameters: [
+          { name: 'companyId', in: 'query', schema: { type: 'integer' } },
+          { name: 'platform', in: 'query', schema: { type: 'string', enum: ['all', 'facebook', 'instagram', 'youtube'] } },
+          { name: 'startDate', in: 'query', schema: { type: 'string', format: 'date' } },
+          { name: 'endDate', in: 'query', schema: { type: 'string', format: 'date' } }
+        ],
+        responses: { 200: { description: 'Social dashboard payload' } }
+      },
+      patch: {
+        tags: ['Social Media'],
+        summary: 'Update automatic social synchronization schedule interval',
+        responses: { 200: { description: 'Schedule updated' } }
+      }
+    },
+    '/api/social/accounts': {
+      get: { tags: ['Social Media'], summary: 'List connected Facebook, Instagram, and YouTube accounts', responses: { 200: { description: 'Account list' } } },
+      post: { tags: ['Social Media'], summary: 'Test or connect a Facebook, Instagram, or YouTube account', responses: { 201: { description: 'Connected' } } },
+      put: { tags: ['Social Media'], summary: 'Reconnect or disconnect a social media account', responses: { 200: { description: 'Updated' } } },
+      delete: { tags: ['Social Media'], summary: 'Remove a connected social media account', responses: { 200: { description: 'Deleted' } } }
+    },
+    '/api/social/sync': {
+      post: { tags: ['Social Media'], summary: 'Trigger immediate synchronization via official social APIs', responses: { 200: { description: 'Sync summary' } } }
+    },
+    '/api/social/posts': {
+      get: { tags: ['Social Media'], summary: 'List paginated published content and engagement metrics', responses: { 200: { description: 'Posts list' } } }
+    },
+    '/api/social/export': {
+      get: {
+        tags: ['Social Media'],
+        summary: 'Download social performance report as .xlsx Excel workbook',
+        parameters: [
+          { name: 'type', in: 'query', schema: { type: 'string', enum: ['monthly', 'historical', 'platform', 'posts'] } },
+          { name: 'platform', in: 'query', schema: { type: 'string', enum: ['all', 'facebook', 'instagram', 'youtube'] } },
+          { name: 'startDate', in: 'query', schema: { type: 'string', format: 'date' } },
+          { name: 'endDate', in: 'query', schema: { type: 'string', format: 'date' } }
+        ],
+        responses: { 200: { description: 'Excel .xlsx binary file' } }
+      }
+    },
+    '/api/social/import': {
+      post: { tags: ['Social Media'], summary: 'Import historical social media Excel (.xlsx) workbook into CRM database', responses: { 200: { description: 'Import summary' } } }
     }
   }
 };

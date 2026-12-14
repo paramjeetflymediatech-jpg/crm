@@ -76,6 +76,18 @@ const createUserSchema = z.object({
   status: z.enum(['active', 'inactive']).optional().default('active')
 });
 
+const socialAccountSchema = z.object({
+  platform: z.enum(['facebook', 'instagram', 'youtube']),
+  external_account_id: z.string().min(1, 'Account / Page / Channel ID is required'),
+  account_name: z.string().optional().or(z.literal('')),
+  account_handle: z.string().optional().or(z.literal('')),
+  access_token: z.string().optional().nullable().or(z.literal('')),
+  refresh_token: z.string().optional().nullable().or(z.literal('')),
+  api_key: z.string().optional().nullable().or(z.literal('')),
+  is_active: z.boolean().optional().default(true),
+  company_id: z.number().int().optional()
+});
+
 module.exports = {
   loginSchema,
   companySettingsSchema,
@@ -83,5 +95,6 @@ module.exports = {
   createLeadSchema,
   updateLeadSchema,
   createTaskSchema,
-  createUserSchema
+  createUserSchema,
+  socialAccountSchema
 };

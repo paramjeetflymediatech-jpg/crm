@@ -14,7 +14,8 @@ import {
   Mail,
   Lock,
   Layers,
-  Headphones
+  Headphones,
+  Share2
 } from 'lucide-react';
 import { apiFetch as fetch } from '@/lib/clientApi';
 import { showSuccess, showError, showConfirm, Toast } from '@/lib/sweetalert';
@@ -225,7 +226,12 @@ export default function AdminPage() {
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Platform Control Panel</h1>
           <p className="text-sm text-slate-505 mt-1">Super Administrative view across all company tenants.</p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Link href="/social-media?companyId=all">
+            <Button variant="outline" className="border-slate-200 text-slate-700 hover:bg-slate-50">
+              <Share2 className="h-4 w-4 mr-2 text-indigo-600" /> Social Analytics
+            </Button>
+          </Link>
           <Link href="/calls">
             <Button variant="outline" className="border-slate-200 text-slate-700 hover:bg-slate-50">
               <Headphones className="h-4 w-4 mr-2 text-indigo-600" /> View Call Records
@@ -293,7 +299,12 @@ export default function AdminPage() {
                     <TableCell className="font-mono text-[10px] text-slate-500 truncate max-w-[120px]" title={c.api_key}>
                       {c.api_key.substring(0, 15)}...
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell className="text-right space-x-2 whitespace-nowrap">
+                      <Link href={`/social-media?companyId=${c.id}`}>
+                        <Button size="sm" variant="outline" className="border-slate-200 text-xs text-slate-700 hover:bg-slate-50">
+                          <Share2 className="h-3.5 w-3.5 mr-1 text-indigo-600" /> Social
+                        </Button>
+                      </Link>
                       <Button 
                         size="sm" 
                         onClick={() => handleToggleSuspend(c)}

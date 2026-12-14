@@ -12,6 +12,10 @@ const Notification = require('./notification');
 const Task = require('./task');
 const AuditLog = require('./auditLog');
 const CallLog = require('./callLog');
+const SocialAccount = require('./socialAccount');
+const SocialPost = require('./socialPost');
+const SocialMonthlyMetric = require('./socialMonthlyMetric');
+const SocialSyncLog = require('./socialSyncLog');
 
 // 1. Company Relationships
 Company.hasMany(User, { foreignKey: 'company_id', onDelete: 'CASCADE' });
@@ -37,6 +41,24 @@ AuditLog.belongsTo(Company, { foreignKey: 'company_id' });
 
 Company.hasMany(CallLog, { foreignKey: 'company_id', onDelete: 'CASCADE' });
 CallLog.belongsTo(Company, { foreignKey: 'company_id' });
+
+Company.hasMany(SocialAccount, { foreignKey: 'company_id', onDelete: 'CASCADE' });
+SocialAccount.belongsTo(Company, { foreignKey: 'company_id' });
+
+Company.hasMany(SocialPost, { foreignKey: 'company_id', onDelete: 'CASCADE' });
+SocialPost.belongsTo(Company, { foreignKey: 'company_id' });
+
+Company.hasMany(SocialMonthlyMetric, { foreignKey: 'company_id', onDelete: 'CASCADE' });
+SocialMonthlyMetric.belongsTo(Company, { foreignKey: 'company_id' });
+
+Company.hasMany(SocialSyncLog, { foreignKey: 'company_id', onDelete: 'CASCADE' });
+SocialSyncLog.belongsTo(Company, { foreignKey: 'company_id' });
+
+SocialAccount.hasMany(SocialPost, { foreignKey: 'social_account_id', onDelete: 'SET NULL' });
+SocialPost.belongsTo(SocialAccount, { foreignKey: 'social_account_id' });
+
+SocialAccount.hasMany(SocialSyncLog, { foreignKey: 'social_account_id', onDelete: 'SET NULL' });
+SocialSyncLog.belongsTo(SocialAccount, { foreignKey: 'social_account_id' });
 
 // 2. User Relationships
 User.hasMany(Lead, { foreignKey: 'assigned_to', as: 'AssignedLeads', onDelete: 'SET NULL' });
@@ -270,5 +292,9 @@ module.exports = {
   Task,
   AuditLog,
   CallLog,
+  SocialAccount,
+  SocialPost,
+  SocialMonthlyMetric,
+  SocialSyncLog,
   syncDatabase
 };

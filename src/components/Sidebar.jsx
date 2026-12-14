@@ -14,7 +14,8 @@ import {
   Headphones,
   LogOut,
   Layers,
-  FileText
+  FileText,
+  Share2
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -34,6 +35,7 @@ export default function Sidebar({ user, onLogout, open, onClose }) {
   menuItems.push(
     { name: 'Follow-ups', href: '/calendar', icon: Calendar },
     { name: 'Reports', href: '/reports', icon: TrendingUp },
+    { name: 'Social Media', href: '/social-media', icon: Share2 },
     { name: 'Profile', href: '/profile', icon: User },
     { name: 'Settings', href: '/settings', icon: Settings }
   );
