@@ -73,6 +73,7 @@ function sanitizeAccount(acc, companyMap = null) {
     has_access_token: Boolean(json.access_token),
     has_api_key: Boolean(json.api_key),
     masked_token: maskSecret(json.access_token || json.api_key),
+    insight_warning: json.metadata?.insight_warning || null,
     metadata: json.metadata || null,
     created_at: json.created_at || json.createdAt,
     updated_at: json.updated_at || json.updatedAt

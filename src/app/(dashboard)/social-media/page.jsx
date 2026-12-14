@@ -509,6 +509,7 @@ export default function SocialMediaPage() {
   };
   const monthlyTotals = dashboard?.monthlyTotals || {};
   const syncAlerts = dashboard?.syncAlerts || [];
+  const insightWarnings = accounts.filter((a) => Boolean(a.insight_warning));
   const syncLogs = dashboard?.syncLogs || [];
   const companies = dashboard?.companies || [];
   const isAllCompanies = Boolean(dashboard?.isAllCompanies);
@@ -685,6 +686,42 @@ export default function SocialMediaPage() {
                     className="h-7 text-xs border-red-200 text-red-700 hover:bg-red-100 shrink-0"
                   >
                     <PlugZap className="h-3 w-3 mr-1" /> Reconnect
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ── Insights Permission Warning Banner (Views / Shares) ── */}
+      {insightWarnings.length > 0 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/90 p-4 space-y-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-amber-900">
+            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+            Limited Insights Permissions: Views or Shares Could Not Be Fetched
+          </div>
+          <div className="space-y-1.5">
+            {insightWarnings.map((acc) => (
+              <div key={acc.id} className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-lg bg-white/80 border border-amber-100 px-3 py-2 text-xs">
+                <div className="text-amber-900">
+                  {acc.company_name && <span className="font-semibold mr-1.5">{acc.company_name} —</span>}
+                  <span className="font-bold uppercase mr-1.5">[{acc.platform}]</span>
+                  <span className="font-semibold">{acc.account_name || acc.external_account_id}:</span>{' '}
+                  <span>{acc.insight_warning}</span>
+                </div>
+                {isAdmin && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setEditingAccount(acc);
+                      setConnectPlatform(acc.platform);
+                      setConnectOpen(true);
+                    }}
+                    className="h-7 text-xs border-amber-200 text-amber-800 hover:bg-amber-100 shrink-0"
+                  >
+                    <PlugZap className="h-3 w-3 mr-1" /> Update Token
                   </Button>
                 )}
               </div>
@@ -1494,6 +1531,12 @@ export default function SocialMediaPage() {
                           {acc.last_error_message && (
                             <div className="rounded bg-red-50 border border-red-200 p-2 text-[11px] text-red-700">
                               {acc.last_error_message}
+                            </div>
+                          )}
+
+                          {!acc.last_error_message && acc.insight_warning && (
+                            <div className="rounded bg-amber-50 border border-amber-200 p-2 text-[11px] text-amber-800">
+                              {acc.insight_warning}
                             </div>
                           )}
 

@@ -212,14 +212,31 @@ async function testFacebookConnection({ external_account_id, access_token }) {
   };
 }
 
+function isMetaInsightPermissionError(data) {
+  const err = data?.error;
+  if (!err) return false;
+  const code = Number(err.code || 0);
+  const msg = String(err.message || '');
+  return (
+    code === 10 ||
+    code === 200 ||
+    /instagram_manage_insights|read_insights|does not have permission|permission error/i.test(msg)
+  );
+}
+
 async function fetchFacebookPostViews(postId, accessToken, targetVideoId = null) {
+  let permissionError = null;
+
   // 1. If attachment has a video ID, try direct video object fields (`views`) first (fast & works on Reels/Videos)
   if (targetVideoId) {
     try {
       const vidUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(targetVideoId)}?fields=views&access_token=${encodeURIComponent(accessToken)}`;
       const { ok, data } = await fetchJsonWithTimeout(vidUrl, {}, 6000);
       if (ok && typeof data?.views === 'number') {
-        return { views: data.views, metricUsed: 'video.views' };
+        return { views: data.views, metricUsed: 'video.views', permissionError: null };
+      }
+      if (isMetaInsightPermissionError(data)) {
+        permissionError = data.error.message;
       }
     } catch {
       // fall through to post insights
@@ -236,36 +253,55 @@ async function fetchFacebookPostViews(postId, accessToken, targetVideoId = null)
         const entry = data.data[0];
         const val = entry?.values?.[0]?.value ?? entry?.total_value?.value;
         if (typeof val === 'number') {
-          return { views: val, metricUsed: metric };
+          return { views: val, metricUsed: metric, permissionError: null };
         }
+      }
+      if (isMetaInsightPermissionError(data)) {
+        permissionError = data.error.message;
+        break;
       }
     } catch {
       // Ignore individual post insight failures and fallback
     }
   }
-  return { views: null, metricUsed: null };
+  return { views: null, metricUsed: null, permissionError };
 }
 
-async function fetchFacebookPageVideosMap(pageId, accessToken) {
+async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
   const videoViewsById = new Map();
   const videoObjects = [];
-  try {
-    let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/videos?fields=${encodeURIComponent('id,views,title,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)')}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
-    let pages = 0;
-    while (nextUrl && pages < 10) {
-      const { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 10000);
-      if (!ok || data?.error || !Array.isArray(data?.data)) break;
-      for (const v of data.data) {
-        if (v.id) {
-          videoViewsById.set(String(v.id), Number(v.views || 0));
-          videoObjects.push(v);
+  const seenVideoIds = new Set();
+
+  const edges = [
+    { edge: 'videos', fields: 'id,views,title,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)' },
+    { edge: 'video_reels', fields: 'id,views,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)' }
+  ];
+
+  for (const { edge, fields } of edges) {
+    try {
+      let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/${edge}?fields=${encodeURIComponent(fields)}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
+      let pages = 0;
+      while (nextUrl && pages < maxPages) {
+        const { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 10000);
+        if (!ok || data?.error || !Array.isArray(data?.data)) break;
+        for (const v of data.data) {
+          if (v.id) {
+            const vidKey = String(v.id);
+            const viewsVal = Number(v.views || 0);
+            const prevViews = videoViewsById.get(vidKey) || 0;
+            videoViewsById.set(vidKey, Math.max(prevViews, viewsVal));
+            if (!seenVideoIds.has(vidKey)) {
+              seenVideoIds.add(vidKey);
+              videoObjects.push(edge === 'video_reels' ? { ...v, _isReel: true } : v);
+            }
+          }
         }
+        nextUrl = data.paging?.next || null;
+        pages++;
       }
-      nextUrl = data.paging?.next || null;
-      pages++;
+    } catch {
+      // Optional endpoint; fallback cleanly
     }
-  } catch {
-    // Optional endpoint; fallback cleanly
   }
   return { videoViewsById, videoObjects };
 }
@@ -311,15 +347,47 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     pagesFetched++;
   }
 
-  // Fetch bulk video views from /{pageId}/videos (covers videos & reels in 1-2 fast calls)
-  const { videoViewsById, videoObjects } = await fetchFacebookPageVideosMap(pageId, token);
+  // Fetch bulk video views from /{pageId}/videos & /{pageId}/video_reels (covers videos & reels fast)
+  const { videoViewsById, videoObjects } = await fetchFacebookPageVideosMap(pageId, token, (!account.last_synced_at || fullHistory) ? 20 : 10);
 
   const now = new Date();
   let totalPostViews = 0;
   let totalPostLikes = 0;
   let syncedCount = 0;
-  let insightLookups = 0;
+  let fbInsightWarning = null;
+  let fbInsightPermissionAbort = false;
   const seenTargetVideoIds = new Set();
+
+  // Pre-collect video posts that need per-post /video insights and resolve them in parallel batches
+  const fbViewsCache = new Map();
+  const fbNeedLookup = [];
+  for (const post of posts) {
+    const attachment = post.attachments?.data?.[0] || {};
+    const mediaTypeRaw = (attachment.media_type || attachment.type || 'post').toLowerCase();
+    const targetId = attachment.target?.id ? String(attachment.target.id) : null;
+    const isVideo = mediaTypeRaw.includes('video') || mediaTypeRaw.includes('reel') || (targetId && videoViewsById.has(targetId));
+    if (!(targetId && videoViewsById.has(targetId)) && isVideo) {
+      fbNeedLookup.push({ postId: String(post.id), targetId });
+    }
+  }
+
+  for (let i = 0; i < fbNeedLookup.length; i += 8) {
+    if (fbInsightPermissionAbort) break;
+    const chunk = fbNeedLookup.slice(i, i + 8);
+    const results = await Promise.all(
+      chunk.map(async (entry) => {
+        const res = await fetchFacebookPostViews(entry.postId, token, entry.targetId);
+        return { postId: entry.postId, res };
+      })
+    );
+    for (const { postId, res } of results) {
+      fbViewsCache.set(postId, res);
+      if (res.permissionError && !fbInsightWarning) {
+        fbInsightWarning = `Facebook Insights permission missing (read_insights required to read video/post views): ${res.permissionError}`;
+        fbInsightPermissionAbort = true;
+      }
+    }
+  }
 
   for (const post of posts) {
     const publishedAt = new Date(post.created_time);
@@ -339,10 +407,9 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     if (targetId && videoViewsById.has(targetId)) {
       viewsCount = videoViewsById.get(targetId) || 0;
       isBanner = false;
-    } else if (isVideo && insightLookups < 30) {
-      insightLookups++;
-      const insight = await fetchFacebookPostViews(post.id, token, targetId);
-      if (insight.views !== null) {
+    } else if (isVideo) {
+      const insight = fbViewsCache.get(String(post.id));
+      if (insight && insight.views !== null) {
         viewsCount = insight.views;
         isBanner = false;
       }
@@ -431,7 +498,8 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     last_error_message: null,
     metadata: {
       ...(account.metadata || {}),
-      linked_instagram: profile.linked_instagram || null
+      linked_instagram: profile.linked_instagram || null,
+      insight_warning: fbInsightWarning
     }
   });
 
@@ -480,35 +548,102 @@ async function testInstagramConnection({ external_account_id, access_token }) {
   };
 }
 
-async function fetchInstagramMediaViews(mediaId, accessToken) {
-  const metricsToTry = ['views', 'plays', 'impressions', 'reach'];
-  for (const metric of metricsToTry) {
+function extractInlineIgInsights(item) {
+  const list = item?.insights?.data;
+  if (!Array.isArray(list)) return { views: null, shares: null };
+
+  let views = null;
+  for (const preferred of ['views', 'plays', 'impressions', 'reach']) {
+    const match = list.find((m) => m.name === preferred);
+    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
+    if (typeof val === 'number') {
+      views = val;
+      break;
+    }
+  }
+
+  const sharesMatch = list.find((m) => m.name === 'shares');
+  const rawShares = sharesMatch?.values?.[0]?.value ?? sharesMatch?.total_value?.value;
+  const shares = typeof rawShares === 'number' ? rawShares : null;
+
+  return { views, shares };
+}
+
+async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel = true) {
+  let views = null;
+  let shares = null;
+  let permissionError = null;
+
+  // 1. Fast combined lookup (works on Graph API v21+ for Reels/Videos/Posts with views+shares)
+  try {
+    const combinedMetrics = isVideoOrReel ? 'views,shares,reach' : 'shares,views';
+    const combinedUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${combinedMetrics}&access_token=${encodeURIComponent(accessToken)}`;
+    const { ok, data } = await fetchJsonWithTimeout(combinedUrl, {}, 6000);
+    if (ok && Array.isArray(data?.data) && data.data.length > 0) {
+      const extracted = extractInlineIgInsights({ insights: data });
+      views = extracted.views;
+      shares = extracted.shares;
+      if ((views !== null || !isVideoOrReel) && shares !== null) {
+        return { views, shares, permissionError: null };
+      }
+    } else if (isMetaInsightPermissionError(data)) {
+      return { views: null, shares: null, permissionError: data.error.message };
+    }
+  } catch {
+    // Fall back to individual metric probes
+  }
+
+  // 2. Fallback views probe for Reels/Videos (skip for static banners if combined wasn't supported)
+  if (isVideoOrReel && views === null) {
+    for (const metric of ['views', 'plays', 'impressions', 'reach']) {
+      try {
+        const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${metric}&access_token=${encodeURIComponent(accessToken)}`;
+        const { ok, data } = await fetchJsonWithTimeout(url, {}, 6000);
+        if (ok && Array.isArray(data?.data) && data.data.length > 0) {
+          const entry = data.data[0];
+          const val = entry?.values?.[0]?.value ?? entry?.total_value?.value;
+          if (typeof val === 'number') {
+            views = val;
+            break;
+          }
+        } else if (isMetaInsightPermissionError(data)) {
+          permissionError = data.error.message;
+          return { views, shares, permissionError };
+        }
+      } catch {
+        // Ignore individual metric error and try next metric
+      }
+    }
+  }
+
+  // 3. Fallback shares probe across Reels/Videos/Carousels/Posts
+  if (shares === null) {
     try {
-      const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${metric}&access_token=${encodeURIComponent(accessToken)}`;
-      const { ok, data } = await fetchJsonWithTimeout(url, {}, 6000);
+      const shareUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=shares&access_token=${encodeURIComponent(accessToken)}`;
+      const { ok, data } = await fetchJsonWithTimeout(shareUrl, {}, 6000);
       if (ok && Array.isArray(data?.data) && data.data.length > 0) {
         const entry = data.data[0];
         const val = entry?.values?.[0]?.value ?? entry?.total_value?.value;
         if (typeof val === 'number') {
-          return { views: val, metricUsed: metric };
+          shares = val;
         }
+      } else if (isMetaInsightPermissionError(data)) {
+        permissionError = data.error.message;
       }
     } catch {
-      // Ignore individual media insight errors
+      // Shares insight is unsupported for some legacy media items
     }
   }
-  return { views: null, metricUsed: null };
+
+  return { views, shares, permissionError };
 }
 
-function extractInlineIgViews(item) {
-  const list = item?.insights?.data;
-  if (!Array.isArray(list)) return null;
-  for (const preferred of ['views', 'plays', 'impressions', 'reach']) {
-    const match = list.find((m) => m.name === preferred);
-    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
-    if (typeof val === 'number') return val;
+function buildIgMediaPageUrl(igUserId, fields, accessToken, afterCursor = null) {
+  let url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent(fields)}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
+  if (afterCursor) {
+    url += `&after=${encodeURIComponent(afterCursor)}`;
   }
-  return null;
+  return url;
 }
 
 async function syncInstagramAccount(account, { fullHistory = false } = {}) {
@@ -519,25 +654,39 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
 
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let mediaItems = [];
-  const fieldsWithInsights = 'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach)';
-  const fieldsBasic = 'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count';
-  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent(fieldsWithInsights)}&limit=50&access_token=${encodeURIComponent(token)}`;
+  const fieldTiers = [
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares)',
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach)',
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count'
+  ];
+  let tierIdx = 0;
+  let afterCursor = null;
+  let nextUrl = buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token);
   let pagesFetched = 0;
 
   while (nextUrl && pagesFetched < maxPages) {
     let { ok, status, data } = await fetchJsonWithTimeout(nextUrl);
-    if ((!ok || data?.error) && pagesFetched === 0) {
-      // Fallback to basic fields if inline insights metric isn't supported for some items
-      const fallbackUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent(fieldsBasic)}&limit=50&access_token=${encodeURIComponent(token)}`;
-      ({ ok, status, data } = await fetchJsonWithTimeout(fallbackUrl));
+
+    // If inline insights fails on a mixed feed or older media page, gracefully downgrade field tier on that same page
+    while ((!ok || data?.error) && tierIdx < fieldTiers.length - 1) {
+      tierIdx++;
+      const downgradedUrl = buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token, afterCursor);
+      ({ ok, status, data } = await fetchJsonWithTimeout(downgradedUrl));
     }
+
     if (!ok || data.error) {
       throw classifyMetaError('instagram', status, data);
     }
     if (Array.isArray(data.data)) {
       mediaItems = mediaItems.concat(data.data);
     }
-    nextUrl = data.paging?.next || null;
+    afterCursor = data.paging?.cursors?.after || null;
+    nextUrl = data.paging?.next
+      ? buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token, afterCursor)
+      : null;
+    if (!afterCursor) {
+      nextUrl = data.paging?.next || null;
+    }
     pagesFetched++;
   }
 
@@ -545,7 +694,40 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   let totalViews = 0;
   let totalLikes = 0;
   let syncedCount = 0;
-  let fallbackLookups = 0;
+  let igInsightWarning = null;
+  let igPermissionAbort = false;
+
+  // Fetch per-item insights in parallel chunks of 8 whenever inline insights did not return views or shares
+  const igInsightsCache = new Map();
+  const needLookup = [];
+  for (const item of mediaItems) {
+    const productType = (item.media_product_type || item.media_type || 'POST').toUpperCase();
+    const isVideoOrReel = productType === 'REELS' || item.media_type === 'VIDEO';
+    const inline = extractInlineIgInsights(item);
+    const missingViews = isVideoOrReel && inline.views === null;
+    const missingShares = inline.shares === null;
+    if (missingViews || missingShares) {
+      needLookup.push({ id: String(item.id), isVideoOrReel, inline });
+    }
+  }
+
+  for (let i = 0; i < needLookup.length; i += 8) {
+    if (igPermissionAbort) break;
+    const chunk = needLookup.slice(i, i + 8);
+    const results = await Promise.all(
+      chunk.map(async (entry) => {
+        const fetched = await fetchInstagramMediaInsights(entry.id, token, entry.isVideoOrReel);
+        return { id: entry.id, fetched };
+      })
+    );
+    for (const { id, fetched } of results) {
+      igInsightsCache.set(id, fetched);
+      if (fetched.permissionError && !igInsightWarning) {
+        igInsightWarning = `Instagram Insights permission missing on token (instagram_manage_insights required to read Views & Shares): ${fetched.permissionError}`;
+        igPermissionAbort = true;
+      }
+    }
+  }
 
   for (const item of mediaItems) {
     const publishedAt = new Date(item.timestamp);
@@ -555,20 +737,20 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     const productType = (item.media_product_type || item.media_type || 'POST').toUpperCase();
     const isVideoOrReel = productType === 'REELS' || item.media_type === 'VIDEO';
 
+    const inline = extractInlineIgInsights(item);
+    const fallbackInsight = igInsightsCache.get(String(item.id)) || { views: null, shares: null };
+
     let viewsCount = 0;
     let isBanner = !isVideoOrReel;
-    const inlineViews = extractInlineIgViews(item);
-    if (inlineViews !== null) {
-      viewsCount = inlineViews;
+    const resolvedViews = inline.views !== null ? inline.views : fallbackInsight.views;
+    if (resolvedViews !== null) {
+      viewsCount = resolvedViews;
       if (viewsCount > 0 || isVideoOrReel) isBanner = false;
-    } else if (isVideoOrReel && fallbackLookups < 40) {
-      fallbackLookups++;
-      const insight = await fetchInstagramMediaViews(item.id, token);
-      if (insight.views !== null) {
-        viewsCount = insight.views;
-        isBanner = false;
-      }
     }
+
+    const sharesCount = Number(
+      inline.shares !== null ? inline.shares : (fallbackInsight.shares ?? 0)
+    );
 
     const likesCount = Number(item.like_count || 0);
     const commentsCount = Number(item.comments_count || 0);
@@ -598,9 +780,9 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
       likes_count: likesCount,
       views_count: viewsCount,
       comments_count: commentsCount,
-      shares_count: 0,
+      shares_count: sharesCount,
       is_banner: isBanner,
-      raw_metrics: { likesCount, commentsCount, viewsCount, productType, mediaType: item.media_type },
+      raw_metrics: { likesCount, commentsCount, sharesCount, viewsCount, productType, mediaType: item.media_type },
       last_synced_at: now
     });
     syncedCount++;
@@ -619,7 +801,11 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     status: 'connected',
     last_synced_at: now,
     last_sync_status: 'success',
-    last_error_message: null
+    last_error_message: null,
+    metadata: {
+      ...(account.metadata || {}),
+      insight_warning: igInsightWarning
+    }
   });
 
   return { postsSynced: syncedCount, profile };
