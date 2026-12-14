@@ -105,7 +105,7 @@ async function postHandler(request) {
       account_handle: data.account_handle || profile.account_handle || null,
       account_url: profile.account_url || null,
       profile_picture_url: profile.profile_picture_url || null,
-      access_token: data.access_token || (existing?.access_token || null),
+      access_token: profile.resolved_access_token || data.access_token || (existing?.access_token || null),
       refresh_token: data.refresh_token || (existing?.refresh_token || null),
       api_key: data.api_key || (existing?.api_key || null),
       status: 'connected',
@@ -130,7 +130,8 @@ async function postHandler(request) {
 
     // Optionally auto-link Instagram Business Account discovered from Facebook Page
     let linkedIgAccount = null;
-    if (data.platform === 'facebook' && body.autoLinkInstagram && profile.linked_instagram?.id && data.access_token) {
+    const effectiveFbToken = profile.resolved_access_token || data.access_token;
+    if (data.platform === 'facebook' && body.autoLinkInstagram && profile.linked_instagram?.id && effectiveFbToken) {
       const ig = profile.linked_instagram;
       const existingIg = await SocialAccount.findOne({
         where: {
@@ -147,7 +148,7 @@ async function postHandler(request) {
         account_handle: ig.username ? `@${ig.username}` : null,
         account_url: ig.username ? `https://www.instagram.com/${ig.username}/` : null,
         profile_picture_url: ig.profile_picture_url || null,
-        access_token: data.access_token,
+        access_token: effectiveFbToken,
         status: 'connected',
         is_active: true,
         followers_count: Number(ig.followers_count || 0),
@@ -242,7 +243,7 @@ async function putHandler(request) {
           account_handle: body.account_handle !== undefined ? body.account_handle : profile.account_handle,
           account_url: profile.account_url || account.account_url,
           profile_picture_url: profile.profile_picture_url || account.profile_picture_url,
-          access_token: nextToken,
+          access_token: profile.resolved_access_token || nextToken,
           api_key: nextApiKey,
           status: 'connected',
           is_active: body.is_active !== undefined ? Boolean(body.is_active) : true,

@@ -86,8 +86,9 @@ function classifyMetaError(platform, status, data) {
 
   // Code 190 / 102 = invalid/expired OAuth token; 401 = unauthorized
   if (status === 401 || code === 190 || code === 102) {
+    const codeTag = `Meta ${code}${subcode ? `/${subcode}` : ''}`;
     return new SocialApiError(
-      `${platform === 'instagram' ? 'Instagram' : 'Facebook'} access token is expired, invalid, or revoked (${rawMsg}). Please reconnect your account.`,
+      `${platform === 'instagram' ? 'Instagram' : 'Facebook'} access token is expired, invalid, or revoked (${rawMsg} [${codeTag}]). Please generate a fresh Long-Lived Page Access Token and reconnect your account.`,
       { platform, code: `META_${code}${subcode ? `_${subcode}` : ''}`, httpStatus: status, isDisconnected: true }
     );
   }
@@ -142,6 +143,35 @@ function classifyYouTubeError(status, data) {
 // Facebook Graph API Connector
 // ─────────────────────────────────────────────────────────────────────────────
 
+async function resolveFacebookPageToken(pageId, rawToken) {
+  const cleanToken = String(rawToken || '').replace(/\s+/g, '');
+  const cleanPageId = String(pageId || '').trim();
+  if (!cleanToken || !cleanPageId) return cleanToken;
+
+  try {
+    const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(cleanPageId)}?fields=access_token&access_token=${encodeURIComponent(cleanToken)}`;
+    const { ok, data } = await fetchJsonWithTimeout(url, {}, 8000);
+    if (ok && data?.access_token) {
+      return String(data.access_token).trim();
+    }
+  } catch {
+    // Ignore if token is already a Page Access Token or cannot query page token field
+  }
+
+  try {
+    const accountsUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/me/accounts?fields=id,access_token&limit=100&access_token=${encodeURIComponent(cleanToken)}`;
+    const { ok, data } = await fetchJsonWithTimeout(accountsUrl, {}, 8000);
+    if (ok && Array.isArray(data?.data)) {
+      const matched = data.data.find((p) => String(p.id) === cleanPageId && p.access_token);
+      if (matched) return String(matched.access_token).trim();
+    }
+  } catch {
+    // Token is likely already a Page Access Token (since /me/accounts only works on User Tokens)
+  }
+
+  return cleanToken;
+}
+
 async function testFacebookConnection({ external_account_id, access_token }) {
   if (!external_account_id || !access_token) {
     throw new SocialApiError('Facebook Page ID and Access Token are required.', {
@@ -152,16 +182,27 @@ async function testFacebookConnection({ external_account_id, access_token }) {
     });
   }
 
+  const cleanPageId = external_account_id.trim();
+  const effectiveToken = await resolveFacebookPageToken(cleanPageId, access_token);
+
   const fields = 'id,name,fan_count,followers_count,link,picture{url},instagram_business_account{id,username,name,followers_count,media_count,profile_picture_url}';
-  const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(external_account_id.trim())}?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(access_token.trim())}`;
+  const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(cleanPageId)}?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(effectiveToken)}`;
 
   const { ok, status, data } = await fetchJsonWithTimeout(url);
   if (!ok || data.error) {
     throw classifyMetaError('facebook', status, data);
   }
 
+  // Verify the token can also read Page posts (catches User Tokens / missing pages_read_engagement early)
+  const postsCheckUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(data.id)}/posts?fields=id&limit=1&access_token=${encodeURIComponent(effectiveToken)}`;
+  const postsCheck = await fetchJsonWithTimeout(postsCheckUrl);
+  if (!postsCheck.ok || postsCheck.data?.error) {
+    throw classifyMetaError('facebook', postsCheck.status, postsCheck.data);
+  }
+
   return {
     external_account_id: data.id,
+    resolved_access_token: effectiveToken,
     account_name: data.name || `Facebook Page ${data.id}`,
     account_url: data.link || `https://www.facebook.com/${data.id}`,
     profile_picture_url: data.picture?.data?.url || null,
@@ -191,10 +232,11 @@ async function fetchFacebookPostViews(postId, accessToken) {
 }
 
 async function syncFacebookAccount(account, { fullHistory = false } = {}) {
-  const token = (account.access_token || '').trim();
+  const rawToken = (account.access_token || '').replace(/\s+/g, '');
   const pageId = (account.external_account_id || '').trim();
 
-  const profile = await testFacebookConnection({ external_account_id: pageId, access_token: token });
+  const profile = await testFacebookConnection({ external_account_id: pageId, access_token: rawToken });
+  const token = profile.resolved_access_token || rawToken;
 
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let posts = [];
@@ -268,6 +310,7 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
   }
 
   await account.update({
+    access_token: token,
     account_name: profile.account_name,
     account_url: profile.account_url,
     profile_picture_url: profile.profile_picture_url,
@@ -302,12 +345,21 @@ async function testInstagramConnection({ external_account_id, access_token }) {
     });
   }
 
+  const cleanIgId = external_account_id.trim();
+  const cleanToken = access_token.replace(/\s+/g, '');
   const fields = 'id,username,name,followers_count,media_count,profile_picture_url';
-  const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(external_account_id.trim())}?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(access_token.trim())}`;
+  const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(cleanIgId)}?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(cleanToken)}`;
 
   const { ok, status, data } = await fetchJsonWithTimeout(url);
   if (!ok || data.error) {
     throw classifyMetaError('instagram', status, data);
+  }
+
+  // Verify the token can also read Instagram media
+  const mediaCheckUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(data.id)}/media?fields=id&limit=1&access_token=${encodeURIComponent(cleanToken)}`;
+  const mediaCheck = await fetchJsonWithTimeout(mediaCheckUrl);
+  if (!mediaCheck.ok || mediaCheck.data?.error) {
+    throw classifyMetaError('instagram', mediaCheck.status, mediaCheck.data);
   }
 
   return {
@@ -341,7 +393,7 @@ async function fetchInstagramMediaViews(mediaId, accessToken) {
 }
 
 async function syncInstagramAccount(account, { fullHistory = false } = {}) {
-  const token = (account.access_token || '').trim();
+  const token = (account.access_token || '').replace(/\s+/g, '');
   const igUserId = (account.external_account_id || '').trim();
 
   const profile = await testInstagramConnection({ external_account_id: igUserId, access_token: token });
@@ -423,6 +475,7 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   }
 
   await account.update({
+    access_token: token,
     account_name: profile.account_name,
     account_handle: profile.account_handle,
     account_url: profile.account_url,
