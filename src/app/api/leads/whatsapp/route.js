@@ -87,8 +87,15 @@ async function authenticateRequest(request, bodyObj = {}) {
       activeCompaniesCount: activeCompanies.length
     });
 
-    // Check 1: Match against each client company's phone number
-    if (cleanDisplay) {
+    // Check 1: Match exact WhatsApp Cloud API phone_number_id (most reliable for single-app multi-tenant routing)
+    if (metaPhoneId) {
+      company = await Company.findOne({
+        where: { whatsapp_phone_number_id: String(metaPhoneId).trim(), status: 'active' }
+      });
+    }
+
+    // Check 2: Match against each client company's phone number
+    if (!company && cleanDisplay) {
       const last10 = cleanDisplay.length >= 10 ? cleanDisplay.slice(-10) : cleanDisplay;
 
       company = activeCompanies.find(c => {
@@ -98,16 +105,11 @@ async function authenticateRequest(request, bodyObj = {}) {
       });
     }
 
-    // Check 2: Match against whatsapp_phone_number_id or facebook_page_id
+    // Check 3: Fallback match against facebook_page_id
     if (!company && metaPhoneId) {
       company = await Company.findOne({
-        where: { whatsapp_phone_number_id: String(metaPhoneId).trim(), status: 'active' }
+        where: { facebook_page_id: String(metaPhoneId).trim(), status: 'active' }
       });
-      if (!company) {
-        company = await Company.findOne({
-          where: { facebook_page_id: String(metaPhoneId).trim(), status: 'active' }
-        });
-      }
     }
     if (!company && wabaId) {
       company = await Company.findOne({
