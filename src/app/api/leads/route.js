@@ -3,6 +3,7 @@ const { Op } = require('sequelize');
 const { Lead, User, LeadActivity, LeadNote, Task, Company } = require('@/models');
 const { withApiAuth } = require('@/lib/apiGuard');
 const { createLeadSchema } = require('@/validations/schemas');
+const { sendLeadWhatsAppAutoReply } = require('@/lib/whatsappAutoReply');
 
 async function getHandler(request) {
   try {
@@ -151,6 +152,15 @@ async function postHandler(request) {
       action: 'Lead Created',
       description: `Lead created manually by ${user.name}.`
     });
+
+    // Trigger WhatsApp Cloud API auto-reply (non-blocking)
+    if (newLead.phone) {
+      sendLeadWhatsAppAutoReply({
+        companyId: targetCompanyId,
+        lead: newLead,
+        isInboundWhatsAppChat: false
+      }).catch(err => console.error('[WhatsApp Auto-Reply] Manual lead error:', err.message));
+    }
 
     return NextResponse.json({
       success: true,

@@ -1,6 +1,7 @@
 const { NextResponse } = require('next/server');
 const { Lead, LeadActivity, Notification, User, Company } = require('@/models');
 const { emitToCompany } = require('@/socket/socketServer');
+const { sendLeadWhatsAppAutoReply } = require('@/lib/whatsappAutoReply');
 
 /**
  * Standard CORS headers for cross-origin website widgets
@@ -97,11 +98,16 @@ async function authenticateRequest(request, bodyObj = {}) {
       });
     }
 
-    // Check 2: Match against facebook_page_id if configured with phone_number_id or WABA ID
+    // Check 2: Match against whatsapp_phone_number_id or facebook_page_id
     if (!company && metaPhoneId) {
       company = await Company.findOne({
-        where: { facebook_page_id: String(metaPhoneId).trim(), status: 'active' }
+        where: { whatsapp_phone_number_id: String(metaPhoneId).trim(), status: 'active' }
       });
+      if (!company) {
+        company = await Company.findOne({
+          where: { facebook_page_id: String(metaPhoneId).trim(), status: 'active' }
+        });
+      }
     }
     if (!company && wabaId) {
       company = await Company.findOne({
@@ -583,7 +589,14 @@ export async function POST(request) {
       console.error('[WhatsApp FCM] FCM setup error:', fcmErr);
     }
 
-    // Email notifications to registered company/admin emails are disabled.
+    // 4. Trigger WhatsApp Cloud API auto-reply (free-form text for Meta Cloud API inbound chat, template for widget/3rd-party webhooks)
+    if (leadRecord.phone) {
+      sendLeadWhatsAppAutoReply({
+        company,
+        lead: leadRecord,
+        isInboundWhatsAppChat: isMetaWebhook
+      }).catch(err => console.error('[WhatsApp Auto-Reply] WhatsApp webhook error:', err.message));
+    }
 
     return NextResponse.json({
       success: true,

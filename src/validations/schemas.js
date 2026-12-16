@@ -12,7 +12,14 @@ const companySettingsSchema = z.object({
   phone: z.string().nullable().optional().or(z.literal('')),
   logo: z.string().nullable().optional().or(z.literal('')),
   facebook_page_id: z.string().nullable().optional().or(z.literal('')),
-  facebook_access_token: z.string().nullable().optional().or(z.literal(''))
+  facebook_access_token: z.string().nullable().optional().or(z.literal('')),
+  whatsapp_auto_reply_enabled: z.boolean().optional(),
+  whatsapp_phone_number_id: z.string().nullable().optional().or(z.literal('')),
+  whatsapp_access_token: z.string().nullable().optional().or(z.literal('')),
+  whatsapp_template_name: z.string().nullable().optional().or(z.literal('')),
+  whatsapp_template_language: z.string().nullable().optional().or(z.literal('')),
+  whatsapp_welcome_message: z.string().nullable().optional().or(z.literal('')),
+  whatsapp_default_country_code: z.string().nullable().optional().or(z.literal(''))
 });
 
 const userProfileSchema = z.object({

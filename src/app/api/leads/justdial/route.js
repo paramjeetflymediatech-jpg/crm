@@ -1,6 +1,7 @@
 const { NextResponse } = require('next/server');
 const { Lead, LeadActivity, Notification, User, Company } = require('@/models');
 const { emitToCompany } = require('@/socket/socketServer');
+const { sendLeadWhatsAppAutoReply } = require('@/lib/whatsappAutoReply');
 
 /**
  * Authenticates company API key from:
@@ -292,7 +293,14 @@ async function processLead(company, payload) {
     console.error('[Justdial FCM] Push setup error:', fcmErr);
   }
 
-  // Email notifications to registered company admin emails are disabled.
+  // Trigger WhatsApp Cloud API auto-reply (non-blocking)
+  if (newLead.phone) {
+    sendLeadWhatsAppAutoReply({
+      company,
+      lead: newLead,
+      isInboundWhatsAppChat: false
+    }).catch(err => console.error('[WhatsApp Auto-Reply] Justdial lead error:', err.message));
+  }
 
   return newLead;
 }

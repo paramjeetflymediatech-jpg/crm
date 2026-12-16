@@ -119,6 +119,23 @@ export default function SettingsPage() {
   const [fbSaved, setFbSaved] = useState(false);
   const [showFbToken, setShowFbToken] = useState(false);
 
+  // WhatsApp Cloud API Auto-Reply states
+  const [waAutoReply, setWaAutoReply] = useState({
+    whatsapp_auto_reply_enabled: false,
+    whatsapp_phone_number_id: '',
+    whatsapp_access_token: '',
+    whatsapp_template_name: '',
+    whatsapp_template_language: 'en_US',
+    whatsapp_welcome_message: 'Hi {{name}}, thank you for contacting {{company}}! Our team has received your enquiry and will connect with you shortly.',
+    whatsapp_default_country_code: '91'
+  });
+  const [waAutoSaving, setWaAutoSaving] = useState(false);
+  const [waAutoSaved, setWaAutoSaved] = useState(false);
+  const [showWaToken, setShowWaToken] = useState(false);
+  const [waTestPhone, setWaTestPhone] = useState('');
+  const [waTestMode, setWaTestMode] = useState('template');
+  const [waTesting, setWaTesting] = useState(false);
+
   // Custom configuration states
   const [statuses, setStatuses] = useState([]);
   const [sources, setSources] = useState([]);
@@ -238,6 +255,15 @@ export default function SettingsPage() {
                   facebook_page_id: d.company.facebook_page_id || '',
                   facebook_access_token: d.company.facebook_access_token || ''
                 });
+                setWaAutoReply({
+                  whatsapp_auto_reply_enabled: Boolean(d.company.whatsapp_auto_reply_enabled),
+                  whatsapp_phone_number_id: d.company.whatsapp_phone_number_id || '',
+                  whatsapp_access_token: d.company.whatsapp_access_token || '',
+                  whatsapp_template_name: d.company.whatsapp_template_name || '',
+                  whatsapp_template_language: d.company.whatsapp_template_language || 'en_US',
+                  whatsapp_welcome_message: d.company.whatsapp_welcome_message || 'Hi {{name}}, thank you for contacting {{company}}! Our team has received your enquiry and will connect with you shortly.',
+                  whatsapp_default_country_code: d.company.whatsapp_default_country_code || '91'
+                });
                 if (d.company.phone) {
                   setWaPhone(prev => prev || d.company.phone);
                 }
@@ -351,6 +377,68 @@ export default function SettingsPage() {
       showError('Error', 'An unexpected error occurred while saving Facebook settings.');
     } finally {
       setFbLoading(false);
+    }
+  };
+
+  // Save Meta WhatsApp Cloud API Auto-Reply settings
+  const handleWaAutoReplySubmit = async (e) => {
+    e.preventDefault();
+    setWaAutoSaving(true);
+    setWaAutoSaved(false);
+    try {
+      const res = await fetch('/api/settings/company', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...company,
+          ...waAutoReply,
+          company_id: company.id || currentUser?.companyId || currentUser?.company_id
+        })
+      });
+      if (res.ok) {
+        setWaAutoSaved(true);
+        setTimeout(() => setWaAutoSaved(false), 3000);
+        Toast.fire({ icon: 'success', title: 'WhatsApp auto-reply settings saved' });
+      } else {
+        const err = await res.json();
+        showError('Save Failed', err.error || 'Failed to save WhatsApp auto-reply settings.');
+      }
+    } catch (err) {
+      console.error(err);
+      showError('Error', 'An unexpected error occurred while saving WhatsApp settings.');
+    } finally {
+      setWaAutoSaving(false);
+    }
+  };
+
+  // Send a test WhatsApp Cloud API message
+  const handleWaTestSend = async () => {
+    if (!waTestPhone.trim()) {
+      showError('Phone Required', 'Enter a WhatsApp number (with country code or 10 digits) to test.');
+      return;
+    }
+    setWaTesting(true);
+    try {
+      const res = await fetch('/api/settings/whatsapp-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          company_id: company.id || currentUser?.companyId || currentUser?.company_id,
+          test_phone: waTestPhone.trim(),
+          mode: waTestMode,
+          ...waAutoReply
+        })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showSuccess('Test Message Sent', data.message || 'WhatsApp message dispatched via Meta Cloud API.');
+      } else {
+        showError('Send Failed', data.error || 'Meta WhatsApp Cloud API rejected the test message.');
+      }
+    } catch (err) {
+      showError('Error', err.message || 'Failed to send test WhatsApp message.');
+    } finally {
+      setWaTesting(false);
     }
   };
 
@@ -1478,9 +1566,196 @@ export default function SettingsPage() {
           </TabsContent>
         )}
 
-        {/* WhatsApp Widget Integration Tab */}
+        {/* WhatsApp Widget & Cloud Auto-Reply Integration Tab */}
         {currentUser?.role !== 'staff' && (
           <TabsContent value="whatsapp" className="space-y-6">
+            {/* Instant Auto-Reply via Official Meta WhatsApp Cloud API */}
+            <Card className="border-slate-200 bg-white text-slate-700 max-w-4xl shadow-xs">
+              <CardHeader className="border-b border-slate-100 pb-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 shadow-xs">
+                      <MessageCircle className="h-6 w-6" />
+                    </div>
+                    <div>
+                      <CardTitle className="text-lg text-slate-900 font-bold flex items-center gap-2">
+                        WhatsApp Instant Lead Auto-Reply (Meta Cloud API)
+                      </CardTitle>
+                      <CardDescription className="text-xs text-slate-500 mt-0.5">
+                        Automatically send a WhatsApp greeting to every new lead from Website Forms, Facebook Ads, Justdial, or WhatsApp
+                      </CardDescription>
+                    </div>
+                  </div>
+                  <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                    waAutoReply.whatsapp_auto_reply_enabled
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-slate-100 text-slate-600 border border-slate-200'
+                  }`}>
+                    {waAutoReply.whatsapp_auto_reply_enabled ? 'Auto-Reply Active' : 'Disabled'}
+                  </span>
+                </div>
+              </CardHeader>
+              <form onSubmit={handleWaAutoReplySubmit}>
+                <CardContent className="space-y-5 pt-5">
+                  {/* Enable/Disable Switch */}
+                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">Enable Automatic WhatsApp Reply on New Leads</p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Dispatches an instant WhatsApp message via Meta Cloud API whenever a new lead with a phone number enters the CRM.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-4">
+                      <input
+                        type="checkbox"
+                        checked={waAutoReply.whatsapp_auto_reply_enabled}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_auto_reply_enabled: e.target.checked }))}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                    </label>
+                  </div>
+
+                  {/* Meta Compliance Info */}
+                  <div className="rounded-lg bg-blue-50/80 border border-blue-200 p-3.5 text-xs text-blue-950 space-y-1.5">
+                    <p className="font-bold">How Meta WhatsApp Cloud API Rules Work:</p>
+                    <ul className="list-disc pl-4 space-y-1 text-blue-900 text-[11px]">
+                      <li><strong>Website Form, Facebook Ads, Justdial, Widget &amp; Manual Leads:</strong> Meta requires an <strong>Approved Template Name</strong> (e.g. <code>welcome_lead</code> or Meta&apos;s starter <code>hello_world</code>) to start a conversation. Parameters <code>{'{{1}}'}</code> (Lead Name) and <code>{'{{2}}'}</code> (Company Name) are automatically filled.</li>
+                      <li><strong>Direct Inbound WhatsApp Messages (Cloud API Webhook):</strong> Automatically replies using your <strong>Inbound Welcome Message</strong> text inside Meta&apos;s free 24-hour service window.</li>
+                    </ul>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700">WhatsApp Phone Number ID *</label>
+                      <Input
+                        value={waAutoReply.whatsapp_phone_number_id}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_phone_number_id: e.target.value }))}
+                        placeholder="e.g. 109876543210123"
+                        className="bg-white font-mono text-xs h-9"
+                        required={waAutoReply.whatsapp_auto_reply_enabled}
+                      />
+                      <p className="text-[11px] text-slate-400">Found in Meta App &rarr; WhatsApp &rarr; API Setup.</p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700">Default Country Code</label>
+                      <Input
+                        value={waAutoReply.whatsapp_default_country_code}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_default_country_code: e.target.value }))}
+                        placeholder="91"
+                        className="bg-white font-mono text-xs h-9"
+                      />
+                      <p className="text-[11px] text-slate-400">Prepended automatically to 10-digit numbers (e.g. 91 for India).</p>
+                    </div>
+
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <div className="flex items-center justify-between">
+                        <label className="font-semibold text-slate-700">WhatsApp Cloud API Access Token (System User / Permanent) *</label>
+                        <button
+                          type="button"
+                          onClick={() => setShowWaToken(!showWaToken)}
+                          className="text-[11px] text-indigo-600 hover:text-indigo-700 flex items-center gap-1 cursor-pointer"
+                        >
+                          {showWaToken ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                          {showWaToken ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
+                      <Input
+                        type={showWaToken ? 'text' : 'password'}
+                        value={waAutoReply.whatsapp_access_token}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_access_token: e.target.value }))}
+                        placeholder="EAA..."
+                        className="bg-white font-mono text-xs h-9"
+                        required={waAutoReply.whatsapp_auto_reply_enabled}
+                      />
+                      <p className="text-[11px] text-slate-400">Needs <code>whatsapp_business_messaging</code> &amp; <code>whatsapp_business_management</code> permissions.</p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700">Approved Template Name (For Forms / Ads / Justdial)</label>
+                      <Input
+                        value={waAutoReply.whatsapp_template_name}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_template_name: e.target.value }))}
+                        placeholder="e.g. welcome_lead or hello_world"
+                        className="bg-white font-mono text-xs h-9"
+                      />
+                      <p className="text-[11px] text-slate-400">Must be approved in WhatsApp Manager &rarr; Message Templates.</p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700">Template Language Code</label>
+                      <Input
+                        value={waAutoReply.whatsapp_template_language}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_template_language: e.target.value }))}
+                        placeholder="en_US"
+                        className="bg-white font-mono text-xs h-9"
+                      />
+                      <p className="text-[11px] text-slate-400">Usually <code>en_US</code> or <code>en</code> matching your Meta template.</p>
+                    </div>
+
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="font-semibold text-slate-700">Inbound WhatsApp Chat Welcome Message (Free-Form Reply)</label>
+                      <textarea
+                        rows={3}
+                        value={waAutoReply.whatsapp_welcome_message}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_welcome_message: e.target.value }))}
+                        placeholder="Hi {{name}}, thank you for contacting {{company}}! Our team will respond shortly."
+                        className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                      <p className="text-[11px] text-slate-400">
+                        Supports placeholders <code>{'{{name}}'}</code> and <code>{'{{company}}'}</code>. Sent automatically when a lead messages your Cloud API WhatsApp number.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Quick Test Box */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2.5">
+                    <p className="text-xs font-bold text-slate-800 uppercase tracking-wider">Test WhatsApp Cloud API Delivery</p>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <Input
+                        value={waTestPhone}
+                        onChange={(e) => setWaTestPhone(e.target.value)}
+                        placeholder="Enter test number e.g. 9876543210"
+                        className="bg-white text-xs h-9 flex-1 font-mono"
+                      />
+                      <select
+                        value={waTestMode}
+                        onChange={(e) => setWaTestMode(e.target.value)}
+                        className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-700"
+                      >
+                        <option value="template">Test Approved Template</option>
+                        <option value="text">Test Welcome Text (24h Window)</option>
+                      </select>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={waTesting}
+                        onClick={handleWaTestSend}
+                        className="h-9 text-xs border-emerald-300 text-emerald-700 hover:bg-emerald-50 shrink-0"
+                      >
+                        {waTesting ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> : <MessageCircle className="h-3.5 w-3.5 mr-1.5" />}
+                        Send Test WhatsApp
+                      </Button>
+                    </div>
+                  </div>
+                </CardContent>
+                <CardFooter className="border-t border-slate-100 flex items-center justify-between bg-slate-50/40 py-3">
+                  {waAutoSaved ? (
+                    <span className="flex items-center gap-1.5 text-xs text-emerald-600 font-medium">
+                      <CheckCircle2 className="h-4 w-4" /> WhatsApp auto-reply settings saved!
+                    </span>
+                  ) : (
+                    <span />
+                  )}
+                  <Button type="submit" disabled={waAutoSaving} className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs">
+                    {waAutoSaving && <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />}
+                    Save Auto-Reply Settings
+                  </Button>
+                </CardFooter>
+              </form>
+            </Card>
+
             <Card className="border-slate-200 bg-white text-slate-700 max-w-4xl shadow-xs">
               <CardHeader className="border-b border-slate-100 pb-5">
                 <div className="flex items-center gap-3">

@@ -2,6 +2,7 @@ const { NextResponse } = require('next/server');
 const { Lead, LeadActivity, Notification, User } = require('@/models');
 const { withApiKey } = require('@/lib/apiGuard');
 const { emitToCompany } = require('@/socket/socketServer');
+const { sendLeadWhatsAppAutoReply } = require('@/lib/whatsappAutoReply');
 
 /**
  * Recursively flattens any unknown JSON object or array payload into clean key-value pairs
@@ -169,7 +170,14 @@ async function handler(request) {
       console.error('[FCM] Push setup error:', fcmErr);
     }
 
-    // Email notifications to registered company admin emails are disabled.
+    // 6. Trigger WhatsApp Cloud API auto-reply (non-blocking)
+    if (newLead.phone) {
+      sendLeadWhatsAppAutoReply({
+        companyId,
+        lead: newLead,
+        isInboundWhatsAppChat: false
+      }).catch(err => console.error('[WhatsApp Auto-Reply] Form lead error:', err.message));
+    }
 
     return NextResponse.json({
       success: true,

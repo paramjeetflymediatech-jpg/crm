@@ -91,7 +91,14 @@ async function putHandler(request) {
       phone, 
       logo, 
       facebook_page_id, 
-      facebook_access_token
+      facebook_access_token,
+      whatsapp_auto_reply_enabled,
+      whatsapp_phone_number_id,
+      whatsapp_access_token,
+      whatsapp_template_name,
+      whatsapp_template_language,
+      whatsapp_welcome_message,
+      whatsapp_default_country_code
     } = validation.data;
 
     // Update fields (preserve existing if omitted or empty during partial updates like logo)
@@ -102,7 +109,14 @@ async function putHandler(request) {
       phone: phone !== undefined ? (phone || null) : company.phone,
       logo: logo !== undefined ? (logo || null) : company.logo,
       facebook_page_id: facebook_page_id !== undefined ? (facebook_page_id || null) : company.facebook_page_id,
-      facebook_access_token: facebook_access_token !== undefined ? (facebook_access_token || null) : company.facebook_access_token
+      facebook_access_token: facebook_access_token !== undefined ? (facebook_access_token || null) : company.facebook_access_token,
+      whatsapp_auto_reply_enabled: whatsapp_auto_reply_enabled !== undefined ? Boolean(whatsapp_auto_reply_enabled) : company.whatsapp_auto_reply_enabled,
+      whatsapp_phone_number_id: whatsapp_phone_number_id !== undefined ? (whatsapp_phone_number_id || null) : company.whatsapp_phone_number_id,
+      whatsapp_access_token: whatsapp_access_token !== undefined ? (whatsapp_access_token || null) : company.whatsapp_access_token,
+      whatsapp_template_name: whatsapp_template_name !== undefined ? (whatsapp_template_name || null) : company.whatsapp_template_name,
+      whatsapp_template_language: whatsapp_template_language !== undefined ? (whatsapp_template_language || 'en_US') : company.whatsapp_template_language,
+      whatsapp_welcome_message: whatsapp_welcome_message !== undefined ? (whatsapp_welcome_message || null) : company.whatsapp_welcome_message,
+      whatsapp_default_country_code: whatsapp_default_country_code !== undefined ? (whatsapp_default_country_code || '91') : company.whatsapp_default_country_code
     });
 
     // Write audit log

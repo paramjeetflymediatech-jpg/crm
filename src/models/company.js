@@ -43,6 +43,37 @@ const Company = sequelize.define('Company', {
     type: DataTypes.TEXT,
     allowNull: true
   },
+  whatsapp_auto_reply_enabled: {
+    type: DataTypes.BOOLEAN,
+    defaultValue: false,
+    allowNull: false
+  },
+  whatsapp_phone_number_id: {
+    type: DataTypes.STRING,
+    allowNull: true
+  },
+  whatsapp_access_token: {
+    type: DataTypes.TEXT,
+    allowNull: true
+  },
+  whatsapp_template_name: {
+    type: DataTypes.STRING,
+    allowNull: true
+  },
+  whatsapp_template_language: {
+    type: DataTypes.STRING(20),
+    defaultValue: 'en_US',
+    allowNull: false
+  },
+  whatsapp_welcome_message: {
+    type: DataTypes.TEXT,
+    allowNull: true
+  },
+  whatsapp_default_country_code: {
+    type: DataTypes.STRING(8),
+    defaultValue: '91',
+    allowNull: false
+  },
   social_sync_interval: {
     type: DataTypes.STRING(16),
     defaultValue: '6h',

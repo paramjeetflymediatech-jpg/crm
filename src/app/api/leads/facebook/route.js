@@ -1,6 +1,7 @@
 const { NextResponse } = require('next/server');
 const { Lead, LeadActivity, Notification, User, Company } = require('@/models');
 const { emitToCompany } = require('@/socket/socketServer');
+const { sendLeadWhatsAppAutoReply } = require('@/lib/whatsappAutoReply');
 const crypto = require('crypto');
 
 require('dotenv').config();
@@ -236,7 +237,14 @@ async function processLeadgenEvent(body) {
           console.error('[FCM] Push setup error:', fcmErr);
         }
 
-        // Email notifications to registered company/admin emails are disabled.
+        // Trigger WhatsApp Cloud API auto-reply (non-blocking)
+        if (newLead.phone) {
+          sendLeadWhatsAppAutoReply({
+            company,
+            lead: newLead,
+            isInboundWhatsAppChat: false
+          }).catch(err => console.error('[WhatsApp Auto-Reply] Facebook lead error:', err.message));
+        }
 
         results.push({ leadgen_id, status: 'created', lead_id: newLead.id });
       } catch (innerError) {
