@@ -141,6 +141,28 @@ async function syncDatabase(force = false) {
       console.log('Database synced successfully (no-alter mode).');
     }
 
+    // Ensure incremental columns on existing `companies` table exist in production no-alter mode
+    const ensureCompanyColumns = [
+      ['whatsapp_auto_reply_enabled', 'TINYINT(1) NOT NULL DEFAULT 0'],
+      ['whatsapp_phone_number_id', 'VARCHAR(255) NULL'],
+      ['whatsapp_access_token', 'TEXT NULL'],
+      ['whatsapp_template_name', 'VARCHAR(255) NULL'],
+      ['whatsapp_template_language', "VARCHAR(20) NOT NULL DEFAULT 'en_US'"],
+      ['whatsapp_welcome_message', 'TEXT NULL'],
+      ['whatsapp_default_country_code', "VARCHAR(8) NOT NULL DEFAULT '91'"],
+      ['social_sync_interval', "VARCHAR(16) NOT NULL DEFAULT '6h'"],
+      ['last_social_sync_at', 'DATETIME NULL']
+    ];
+    for (const [colName, definition] of ensureCompanyColumns) {
+      const [cols] = await sequelize.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'companies' AND COLUMN_NAME = '${colName}'`
+      );
+      if (!cols || cols.length === 0) {
+        await sequelize.query(`ALTER TABLE companies ADD COLUMN \`${colName}\` ${definition}`);
+        console.log(`Added missing column companies.${colName}`);
+      }
+    }
+
     // Seed default entities if table is empty
     const companyCount = await Company.count();
     if (companyCount === 0) {
