@@ -695,6 +695,9 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   let totalLikes = 0;
   let syncedCount = 0;
   let igInsightWarning = null;
+  let igInsightSuccessCount = 0;
+  let igPermErrorCount = 0;
+  let firstIgPermError = null;
   let igPermissionAbort = false;
 
   // Fetch per-item insights in parallel chunks of 8 whenever inline insights did not return views or shares
@@ -704,6 +707,9 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     const productType = (item.media_product_type || item.media_type || 'POST').toUpperCase();
     const isVideoOrReel = productType === 'REELS' || item.media_type === 'VIDEO';
     const inline = extractInlineIgInsights(item);
+    if (inline.views !== null || inline.shares !== null) {
+      igInsightSuccessCount++;
+    }
     const missingViews = isVideoOrReel && inline.views === null;
     const missingShares = inline.shares === null;
     if (missingViews || missingShares) {
@@ -722,11 +728,21 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     );
     for (const { id, fetched } of results) {
       igInsightsCache.set(id, fetched);
-      if (fetched.permissionError && !igInsightWarning) {
-        igInsightWarning = `Instagram Insights permission missing on token (instagram_manage_insights required to read Views & Shares): ${fetched.permissionError}`;
-        igPermissionAbort = true;
+      if (fetched.views !== null || fetched.shares !== null) {
+        igInsightSuccessCount++;
+      }
+      if (fetched.permissionError) {
+        igPermErrorCount++;
+        if (!firstIgPermError) firstIgPermError = fetched.permissionError;
       }
     }
+    if (igPermErrorCount >= 5 && igInsightSuccessCount === 0) {
+      igPermissionAbort = true;
+    }
+  }
+
+  if (igPermErrorCount > 0 && igInsightSuccessCount === 0 && firstIgPermError) {
+    igInsightWarning = `Instagram Insights permission missing on token (instagram_manage_insights required to read Views & Shares): ${firstIgPermError}`;
   }
 
   for (const item of mediaItems) {
@@ -1065,6 +1081,17 @@ async function syncYouTubeAccount(account, { fullHistory = false } = {}) {
 // Post Upsert & Monthly Metrics Aggregation
 // ─────────────────────────────────────────────────────────────────────────────
 
+function normalizeSocialUrlMatchKey(platform, rawUrl) {
+  if (!rawUrl) return null;
+  const trimmed = String(rawUrl).trim().toLowerCase().split('#')[0].split('?')[0].replace(/\/+$/, '');
+  if (!trimmed) return null;
+  if (platform === 'instagram') {
+    const m = trimmed.match(/instagram\.com\/(?:p|reel|tv)\/([^/]+)/);
+    if (m && m[1]) return `ig_code:${m[1]}`;
+  }
+  return trimmed;
+}
+
 async function upsertSocialPost(payload) {
   const existing = await SocialPost.findOne({
     where: {
@@ -1078,6 +1105,29 @@ async function upsertSocialPost(payload) {
     await existing.update(payload);
     return existing;
   }
+
+  // If this is a live API post and a historical Excel-imported row exists for the same URL,
+  // upgrade that historical row in-place so metrics stay current instead of creating duplicates.
+  if (!String(payload.external_post_id || '').startsWith('excel_') && payload.post_url) {
+    const incomingKey = normalizeSocialUrlMatchKey(payload.platform, payload.post_url);
+    if (incomingKey) {
+      const excelCandidates = await SocialPost.findAll({
+        where: {
+          company_id: payload.company_id,
+          platform: payload.platform,
+          external_post_id: { [Op.like]: 'excel_%' }
+        }
+      });
+      const matchedExcel = excelCandidates.find(
+        (row) => normalizeSocialUrlMatchKey(payload.platform, row.post_url) === incomingKey
+      );
+      if (matchedExcel) {
+        await matchedExcel.update(payload);
+        return matchedExcel;
+      }
+    }
+  }
+
   return await SocialPost.create(payload);
 }
 

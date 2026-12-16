@@ -246,7 +246,8 @@ export default function ConnectAccountDialog({
                 ...buildPayload({
                   id: editingAccount.id,
                   action: 'reconnect',
-                  verify: true
+                  verify: true,
+                  syncNow: true
                 })
               }
             : buildPayload({

@@ -230,6 +230,7 @@ async function putHandler(request) {
     const nextToken = body.access_token ? body.access_token : account.access_token;
     const nextApiKey = body.api_key ? body.api_key : account.api_key;
 
+    let syncResult = null;
     if (body.verify !== false && (body.access_token || body.api_key || body.external_account_id || body.action === 'reconnect')) {
       try {
         const profile = await testAccountConnection(account.platform, {
@@ -250,6 +251,12 @@ async function putHandler(request) {
           followers_count: profile.followers_count || account.followers_count,
           last_error_message: null
         });
+
+        if (body.syncNow !== false) {
+          syncResult = await syncSingleSocialAccount(account, 'manual', { fullHistory: Boolean(body.fullHistory) });
+          await recalculateCompanyMonthlyMetrics(targetCompanyId);
+          await account.reload();
+        }
       } catch (apiErr) {
         return NextResponse.json({ error: apiErr.message || 'Verification failed.' }, { status: 400 });
       }
@@ -261,7 +268,7 @@ async function putHandler(request) {
       });
     }
 
-    return NextResponse.json({ success: true, account: sanitizeAccount(account) });
+    return NextResponse.json({ success: true, account: sanitizeAccount(account), syncResult });
   } catch (error) {
     console.error('PUT /api/social/accounts Error:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
