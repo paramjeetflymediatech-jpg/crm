@@ -550,10 +550,10 @@ async function testInstagramConnection({ external_account_id, access_token }) {
 
 function extractInlineIgInsights(item) {
   const list = item?.insights?.data;
-  if (!Array.isArray(list)) return { views: null, shares: null };
+  if (!Array.isArray(list)) return { views: null, shares: null, likes: null };
 
   let views = null;
-  for (const preferred of ['views', 'plays', 'impressions', 'reach']) {
+  for (const preferred of ['total_views', 'views', 'plays', 'impressions', 'reach']) {
     const match = list.find((m) => m.name === preferred);
     const val = match?.values?.[0]?.value ?? match?.total_value?.value;
     if (typeof val === 'number') {
@@ -566,31 +566,49 @@ function extractInlineIgInsights(item) {
   const rawShares = sharesMatch?.values?.[0]?.value ?? sharesMatch?.total_value?.value;
   const shares = typeof rawShares === 'number' ? rawShares : null;
 
-  return { views, shares };
+  let likes = null;
+  for (const preferred of ['total_likes', 'likes']) {
+    const match = list.find((m) => m.name === preferred);
+    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
+    if (typeof val === 'number') {
+      likes = val;
+      break;
+    }
+  }
+
+  return { views, shares, likes };
 }
 
 async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel = true) {
   let views = null;
   let shares = null;
+  let likes = null;
   let permissionError = null;
 
-  // 1. Fast combined lookup (works on Graph API v21+ for Reels/Videos/Posts with views+shares)
-  try {
-    const combinedMetrics = isVideoOrReel ? 'views,shares,reach' : 'shares,views';
-    const combinedUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${combinedMetrics}&access_token=${encodeURIComponent(accessToken)}`;
-    const { ok, data } = await fetchJsonWithTimeout(combinedUrl, {}, 6000);
-    if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-      const extracted = extractInlineIgInsights({ insights: data });
-      views = extracted.views;
-      shares = extracted.shares;
-      if ((views !== null || !isVideoOrReel) && shares !== null) {
-        return { views, shares, permissionError: null };
+  // 1. Fast combined lookup (includes total_likes/likes for boosted posts when supported)
+  const combinedAttempts = isVideoOrReel
+    ? ['views,shares,reach,likes,total_likes', 'views,shares,reach,likes', 'views,shares,reach']
+    : ['shares,views,likes,total_likes', 'shares,views,likes', 'shares,views'];
+
+  for (const combinedMetrics of combinedAttempts) {
+    try {
+      const combinedUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${combinedMetrics}&access_token=${encodeURIComponent(accessToken)}`;
+      const { ok, data } = await fetchJsonWithTimeout(combinedUrl, {}, 6000);
+      if (ok && Array.isArray(data?.data) && data.data.length > 0) {
+        const extracted = extractInlineIgInsights({ insights: data });
+        views = extracted.views;
+        shares = extracted.shares;
+        likes = extracted.likes;
+        if ((views !== null || !isVideoOrReel) && shares !== null) {
+          return { views, shares, likes, permissionError: null };
+        }
+        break;
+      } else if (isMetaInsightPermissionError(data)) {
+        return { views: null, shares: null, likes: null, permissionError: data.error.message };
       }
-    } else if (isMetaInsightPermissionError(data)) {
-      return { views: null, shares: null, permissionError: data.error.message };
+    } catch {
+      // Fall back to next metric combination or individual probes
     }
-  } catch {
-    // Fall back to individual metric probes
   }
 
   // 2. Fallback views probe for Reels/Videos (skip for static banners if combined wasn't supported)
@@ -608,7 +626,7 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
           }
         } else if (isMetaInsightPermissionError(data)) {
           permissionError = data.error.message;
-          return { views, shares, permissionError };
+          return { views, shares, likes, permissionError };
         }
       } catch {
         // Ignore individual metric error and try next metric
@@ -635,7 +653,7 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
     }
   }
 
-  return { views, shares, permissionError };
+  return { views, shares, likes, permissionError };
 }
 
 function buildIgMediaPageUrl(igUserId, fields, accessToken, afterCursor = null) {
@@ -655,7 +673,8 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let mediaItems = [];
   const fieldTiers = [
-    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares)',
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes,total_likes)',
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count'
   ];
@@ -754,7 +773,7 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     const isVideoOrReel = productType === 'REELS' || item.media_type === 'VIDEO';
 
     const inline = extractInlineIgInsights(item);
-    const fallbackInsight = igInsightsCache.get(String(item.id)) || { views: null, shares: null };
+    const fallbackInsight = igInsightsCache.get(String(item.id)) || { views: null, shares: null, likes: null };
 
     let viewsCount = 0;
     let isBanner = !isVideoOrReel;
@@ -768,7 +787,8 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
       inline.shares !== null ? inline.shares : (fallbackInsight.shares ?? 0)
     );
 
-    const likesCount = Number(item.like_count || 0);
+    const resolvedInsightLikes = inline.likes !== null ? inline.likes : fallbackInsight.likes;
+    const likesCount = Math.max(Number(item.like_count || 0), Number(resolvedInsightLikes || 0));
     const commentsCount = Number(item.comments_count || 0);
     totalViews += viewsCount;
     totalLikes += likesCount;
