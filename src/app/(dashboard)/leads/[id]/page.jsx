@@ -65,6 +65,41 @@ export default function LeadDetailPage({ params: paramsPromise }) {
     file: null
   });
 
+  // Self-Hosted Cloud VoIP Click-to-Call state
+  const [voipStatus, setVoipStatus] = useState({ enabled: false, didNumber: null, agentPhone: '', serverConfigured: false });
+  const [showVoipModal, setShowVoipModal] = useState(false);
+  const [voipAgentPhone, setVoipAgentPhone] = useState('');
+  const [voipCalling, setVoipCalling] = useState(false);
+
+  const handleVoipCallSubmit = async (e) => {
+    e.preventDefault();
+    if (!lead) return;
+    try {
+      setVoipCalling(true);
+      const res = await fetch('/api/calls/voip/click-to-call', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lead_id: lead.id,
+          phone_number: lead.phone,
+          agent_phone: voipAgentPhone
+        })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showSuccess('VoIP Call Triggered', data.message || 'Your phone/SIP extension will ring first.');
+        setShowVoipModal(false);
+        refreshLead();
+      } else {
+        showError('VoIP Call Failed', data.error || 'Could not initiate VoIP call.');
+      }
+    } catch (err) {
+      showError('Error', err.message || 'Failed contacting VoIP endpoint.');
+    } finally {
+      setVoipCalling(false);
+    }
+  };
+
   const handleCallSubmit = async (e) => {
     e.preventDefault();
     if (!lead) return;
@@ -138,10 +173,11 @@ export default function LeadDetailPage({ params: paramsPromise }) {
 
     const fetchAllData = async () => {
       try {
-        const [resLead, resStatus, resUsers] = await Promise.all([
+        const [resLead, resStatus, resUsers, resVoip] = await Promise.all([
           fetch(`/api/leads/${params.id}`),
           fetch('/api/leads/statuses'),
-          fetch('/api/users')
+          fetch('/api/users'),
+          fetch('/api/calls/voip/status')
         ]);
 
         if (resLead.ok) {
@@ -159,6 +195,12 @@ export default function LeadDetailPage({ params: paramsPromise }) {
         if (resUsers.ok) {
           const d = await resUsers.json();
           setTeam(d.users || []);
+        }
+
+        if (resVoip?.ok) {
+          const d = await resVoip.json();
+          setVoipStatus(d);
+          if (d.agentPhone) setVoipAgentPhone(d.agentPhone);
         }
       } catch (err) {
         console.error(err);
@@ -370,20 +412,34 @@ export default function LeadDetailPage({ params: paramsPromise }) {
                 <span>Sync Date: {lead.created_at || lead.createdAt ? new Date(lead.created_at || lead.createdAt).toLocaleDateString() : 'N/A'}</span>
               </div>
               {lead.phone && (
-                <div className="flex gap-2 pt-1">
-                  <a
-                    href={`tel:${lead.phone.replace(/[^0-9+]/g, '')}`}
-                    className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-xs h-9 flex items-center justify-center gap-1.5 shadow-xs rounded-lg transition"
-                  >
-                    <Phone className="h-3.5 w-3.5" /> Call Phone
-                  </a>
-                  <Button
-                    onClick={() => setShowCallModal(true)}
-                    variant="outline"
-                    className="flex-1 border-slate-200 hover:bg-slate-50 text-slate-700 font-medium text-xs h-9 flex items-center justify-center gap-1.5 shadow-xs rounded-lg"
-                  >
-                    <FileAudio className="h-3.5 w-3.5 text-indigo-600" /> Log Call
-                  </Button>
+                <div className="space-y-2 pt-1">
+                  {voipStatus.enabled && (
+                    <Button
+                      type="button"
+                      onClick={() => {
+                        setVoipAgentPhone((prev) => prev || currentUser?.phone || '');
+                        setShowVoipModal(true);
+                      }}
+                      className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs h-9 flex items-center justify-center gap-1.5 shadow-xs rounded-lg"
+                    >
+                      <PhoneCall className="h-3.5 w-3.5" /> Cloud VoIP Call (Auto Record)
+                    </Button>
+                  )}
+                  <div className="flex gap-2">
+                    <a
+                      href={`tel:${lead.phone.replace(/[^0-9+]/g, '')}`}
+                      className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-xs h-9 flex items-center justify-center gap-1.5 shadow-xs rounded-lg transition"
+                    >
+                      <Phone className="h-3.5 w-3.5" /> Call Phone
+                    </a>
+                    <Button
+                      onClick={() => setShowCallModal(true)}
+                      variant="outline"
+                      className="flex-1 border-slate-200 hover:bg-slate-50 text-slate-700 font-medium text-xs h-9 flex items-center justify-center gap-1.5 shadow-xs rounded-lg"
+                    >
+                      <FileAudio className="h-3.5 w-3.5 text-indigo-600" /> Log Call
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>
@@ -965,6 +1021,56 @@ export default function LeadDetailPage({ params: paramsPromise }) {
                 ) : (
                   'Save Call Record'
                 )}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* 2-Legged VoIP Click-to-Call Dialog */}
+      <Dialog open={showVoipModal} onOpenChange={setShowVoipModal}>
+        <DialogContent className="border-slate-200 bg-white text-slate-900 sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-base font-bold flex items-center gap-2">
+              <PhoneCall className="h-4 w-4 text-indigo-600" /> 2-Legged Cloud VoIP Call
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleVoipCallSubmit} className="space-y-4 pt-2">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Customer:</span>
+                <span className="font-mono font-semibold text-slate-800">{lead.phone}</span>
+              </div>
+              {voipStatus.didNumber && (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Caller ID (DID):</span>
+                  <span className="font-mono text-slate-700">{voipStatus.didNumber}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-slate-600">
+                Your Agent Mobile or SIP Extension
+              </label>
+              <Input
+                required
+                placeholder="e.g. +919888484310 or SIP ext 1001"
+                value={voipAgentPhone}
+                onChange={(e) => setVoipAgentPhone(e.target.value)}
+                className="border-slate-200 bg-slate-50 text-xs font-mono text-slate-900"
+              />
+              <p className="text-[11px] text-slate-400">
+                Your VoIP server rings this number/extension first, then bridges the customer and records 2-way stereo audio automatically.
+              </p>
+            </div>
+
+            <DialogFooter className="pt-2 gap-2">
+              <Button type="button" variant="ghost" onClick={() => setShowVoipModal(false)} className="text-xs text-slate-500">
+                Cancel
+              </Button>
+              <Button type="submit" disabled={voipCalling} className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">
+                {voipCalling ? <><Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> Connecting...</> : 'Start VoIP Call'}
               </Button>
             </DialogFooter>
           </form>

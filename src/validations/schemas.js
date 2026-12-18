@@ -19,7 +19,13 @@ const companySettingsSchema = z.object({
   whatsapp_template_name: z.string().nullable().optional().or(z.literal('')),
   whatsapp_template_language: z.string().nullable().optional().or(z.literal('')),
   whatsapp_welcome_message: z.string().nullable().optional().or(z.literal('')),
-  whatsapp_default_country_code: z.string().nullable().optional().or(z.literal(''))
+  whatsapp_default_country_code: z.string().nullable().optional().or(z.literal('')),
+  voip_provider: z.enum(['freeswitch', 'asterisk', 'custom_webhook']).optional(),
+  voip_server_url: z.string().nullable().optional().or(z.literal('')),
+  voip_api_key: z.string().nullable().optional().or(z.literal('')),
+  voip_webhook_secret: z.string().nullable().optional().or(z.literal('')),
+  voip_did_number: z.string().nullable().optional().or(z.literal('')),
+  voip_dialplan_context: z.string().nullable().optional().or(z.literal(''))
 });
 
 const userProfileSchema = z.object({

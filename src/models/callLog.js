@@ -65,6 +65,11 @@ const CallLog = sequelize.define('CallLog', {
     type: DataTypes.STRING,
     allowNull: true
   },
+  provider: {
+    type: DataTypes.STRING(32),
+    defaultValue: 'manual',
+    allowNull: false
+  },
   notes: {
     type: DataTypes.TEXT,
     allowNull: true

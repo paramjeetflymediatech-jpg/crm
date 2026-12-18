@@ -1,0 +1,43 @@
+<!-- FreeSWITCH Dialplan Template for Self-Hosted CRM Cloud VoIP -->
+<!-- Place gateway XML under /etc/freeswitch/sip_profiles/external/my_sip_trunk.xml -->
+<!--
+<include>
+  <gateway name="my_sip_trunk">
+    <param name="username" value="YOUR_TRUNK_USERNAME"/>
+    <param name="password" value="YOUR_TRUNK_PASSWORD"/>
+    <param name="proxy" value="sip.yourtelecom.in"/>
+    <param name="register" value="true"/>
+    <param name="caller-id-in-from" value="true"/>
+  </gateway>
+</include>
+-->
+
+<!-- Place dialplan XML under /etc/freeswitch/dialplan/crm-outbound.xml -->
+<include>
+  <context name="crm-outbound">
+    <!-- 2-Legged Outbound Bridge with 2-Way Stereo Recording -->
+    <extension name="crm_click_to_call">
+      <condition field="destination_number" expression="^(\+?\d{7,15})$">
+        <action application="set" data="RECORD_STEREO=true"/>
+        <action application="set" data="recording_follow_transfer=true"/>
+        <action application="record_session" data="${crm_record_file}"/>
+        <action application="set" data="api_hangup_hook=system curl -s -X POST https://YOUR_CRM_DOMAIN/api/calls/voip/webhook -H 'x-voip-secret: YOUR_WEBHOOK_SECRET' -F 'call_sid=${uuid}' -F 'status=completed' -F 'duration=${billsec}' -F 'direction=outbound' -F 'file=@${crm_record_file}'"/>
+        <action application="bridge" data="sofia/gateway/my_sip_trunk/$1"/>
+      </condition>
+    </extension>
+  </context>
+
+  <!-- Inbound DID Routing into CRM -->
+  <context name="public">
+    <extension name="crm_inbound_did">
+      <condition field="destination_number" expression="^(911615001234)$">
+        <action application="set" data="RECORD_STEREO=true"/>
+        <action application="set" data="inbound_rec=/var/lib/voip-recordings/in_${uuid}.wav"/>
+        <action application="record_session" data="${inbound_rec}"/>
+        <action application="set" data="api_hangup_hook=system curl -s -X POST https://YOUR_CRM_DOMAIN/api/calls/voip/webhook -H 'x-voip-secret: YOUR_WEBHOOK_SECRET' -F 'call_sid=${uuid}' -F 'direction=inbound' -F 'did_number=$1' -F 'from_number=${caller_id_number}' -F 'to_number=$1' -F 'status=${hangup_cause}' -F 'duration=${billsec}' -F 'file=@${inbound_rec}'"/>
+        <!-- Ring Agent SIP extensions 1001 & 1002 simultaneously, or failover to mobile -->
+        <action application="bridge" data="user/1001,user/1002"/>
+      </condition>
+    </extension>
+  </context>
+</include>

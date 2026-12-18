@@ -98,8 +98,16 @@ async function putHandler(request) {
       whatsapp_template_name,
       whatsapp_template_language,
       whatsapp_welcome_message,
-      whatsapp_default_country_code
+      whatsapp_default_country_code,
+      voip_provider,
+      voip_server_url,
+      voip_api_key,
+      voip_webhook_secret,
+      voip_did_number,
+      voip_dialplan_context
     } = validation.data;
+
+    const canEditVoip = user.role === 'super_admin' || Boolean(company.voip_enabled);
 
     // Update fields (preserve existing if omitted or empty during partial updates like logo)
     await company.update({
@@ -116,7 +124,15 @@ async function putHandler(request) {
       whatsapp_template_name: whatsapp_template_name !== undefined ? (whatsapp_template_name || null) : company.whatsapp_template_name,
       whatsapp_template_language: whatsapp_template_language !== undefined ? (whatsapp_template_language || 'en_US') : company.whatsapp_template_language,
       whatsapp_welcome_message: whatsapp_welcome_message !== undefined ? (whatsapp_welcome_message || null) : company.whatsapp_welcome_message,
-      whatsapp_default_country_code: whatsapp_default_country_code !== undefined ? (whatsapp_default_country_code || '91') : company.whatsapp_default_country_code
+      whatsapp_default_country_code: whatsapp_default_country_code !== undefined ? (whatsapp_default_country_code || '91') : company.whatsapp_default_country_code,
+      ...(canEditVoip ? {
+        voip_provider: voip_provider || company.voip_provider,
+        voip_server_url: voip_server_url !== undefined ? (voip_server_url ? String(voip_server_url).trim().replace(/\/+$/, '') : null) : company.voip_server_url,
+        voip_api_key: voip_api_key !== undefined ? (voip_api_key || null) : company.voip_api_key,
+        voip_webhook_secret: voip_webhook_secret !== undefined ? (voip_webhook_secret || null) : company.voip_webhook_secret,
+        voip_did_number: voip_did_number !== undefined ? (voip_did_number || null) : company.voip_did_number,
+        voip_dialplan_context: voip_dialplan_context || company.voip_dialplan_context
+      } : {})
     });
 
     // Write audit log

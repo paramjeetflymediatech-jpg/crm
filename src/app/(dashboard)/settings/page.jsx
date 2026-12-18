@@ -57,6 +57,7 @@ export default function SettingsPage() {
   const [copiedWaWidget, setCopiedWaWidget] = useState(false);
   const [copiedWaApi, setCopiedWaApi] = useState(false);
   const [copiedWaWebhook, setCopiedWaWebhook] = useState(false);
+  const [copiedVoipWebhook, setCopiedVoipWebhook] = useState(false);
 
   // WhatsApp Widget Settings
   const [waPhone, setWaPhone] = useState('');
@@ -135,6 +136,19 @@ export default function SettingsPage() {
   const [waTestPhone, setWaTestPhone] = useState('');
   const [waTestMode, setWaTestMode] = useState('template');
   const [waTesting, setWaTesting] = useState(false);
+
+  // Custom Cloud VoIP states (only visible when Super Admin enables voip_enabled)
+  const [voipSettings, setVoipSettings] = useState({
+    voip_enabled: false,
+    voip_provider: 'freeswitch',
+    voip_server_url: '',
+    voip_api_key: '',
+    voip_webhook_secret: '',
+    voip_did_number: '',
+    voip_dialplan_context: 'crm-outbound'
+  });
+  const [voipSaving, setVoipSaving] = useState(false);
+  const [voipSaved, setVoipSaved] = useState(false);
 
   // Custom configuration states
   const [statuses, setStatuses] = useState([]);
@@ -263,6 +277,15 @@ export default function SettingsPage() {
                   whatsapp_template_language: d.company.whatsapp_template_language || 'en_US',
                   whatsapp_welcome_message: d.company.whatsapp_welcome_message || 'Hi {{name}}, thank you for contacting {{company}}! Our team has received your enquiry and will connect with you shortly.',
                   whatsapp_default_country_code: d.company.whatsapp_default_country_code || '91'
+                });
+                setVoipSettings({
+                  voip_enabled: Boolean(d.company.voip_enabled),
+                  voip_provider: d.company.voip_provider || 'freeswitch',
+                  voip_server_url: d.company.voip_server_url || '',
+                  voip_api_key: d.company.voip_api_key || '',
+                  voip_webhook_secret: d.company.voip_webhook_secret || '',
+                  voip_did_number: d.company.voip_did_number || '',
+                  voip_dialplan_context: d.company.voip_dialplan_context || 'crm-outbound'
                 });
                 if (d.company.phone) {
                   setWaPhone(prev => prev || d.company.phone);
@@ -768,6 +791,11 @@ export default function SettingsPage() {
           {currentUser?.role !== 'staff' && (
             <TabsTrigger value="whatsapp" className="rounded-md data-[state=active]:bg-white data-[state=active]:text-slate-900 data-[state=active]:shadow-sm px-4">
               <MessageCircle className="h-4 w-4 mr-1.5 text-emerald-600" /> WhatsApp Widget
+            </TabsTrigger>
+          )}
+          {currentUser?.role !== 'staff' && voipSettings.voip_enabled && (
+            <TabsTrigger value="voip" className="rounded-md data-[state=active]:bg-white data-[state=active]:text-slate-900 data-[state=active]:shadow-sm px-4">
+              <PhoneCall className="h-4 w-4 mr-1.5 text-indigo-600" /> Cloud VoIP
             </TabsTrigger>
           )}
           <TabsTrigger value="profile" className="rounded-md data-[state=active]:bg-white data-[state=active]:text-slate-900 data-[state=active]:shadow-sm px-4">
@@ -2138,6 +2166,165 @@ Content-Type: application/json
                 </div>
 
               </CardContent>
+            </Card>
+          </TabsContent>
+        )}
+
+        {/* 5b. Cloud VoIP Tab (visible only when enabled by Super Admin) */}
+        {currentUser?.role !== 'staff' && voipSettings.voip_enabled && (
+          <TabsContent value="voip" className="space-y-6">
+            <Card className="border-slate-200 bg-white text-slate-700 max-w-4xl shadow-xs">
+              <CardHeader className="border-b border-slate-100 pb-5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-600 shadow-xs">
+                      <PhoneCall className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <CardTitle className="text-lg text-slate-900">Self-Hosted Cloud VoIP (Your Telephony Engine)</CardTitle>
+                      <CardDescription className="text-xs text-slate-500 mt-0.5">
+                        2-legged Click-to-Call, inbound DID routing, and automatic stereo call recordings via FreeSWITCH / Asterisk.
+                      </CardDescription>
+                    </div>
+                  </div>
+                  <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                    Active
+                  </span>
+                </div>
+              </CardHeader>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setVoipSaving(true);
+                  setVoipSaved(false);
+                  try {
+                    const res = await fetch('/api/settings/company', {
+                      method: 'PUT',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        company_id: company.id,
+                        voip_provider: voipSettings.voip_provider,
+                        voip_server_url: voipSettings.voip_server_url,
+                        voip_api_key: voipSettings.voip_api_key,
+                        voip_webhook_secret: voipSettings.voip_webhook_secret,
+                        voip_did_number: voipSettings.voip_did_number,
+                        voip_dialplan_context: voipSettings.voip_dialplan_context
+                      })
+                    });
+                    if (res.ok) {
+                      setVoipSaved(true);
+                      Toast.fire({ icon: 'success', title: 'Cloud VoIP settings saved' });
+                    } else {
+                      const err = await res.json();
+                      showError('Save Failed', err.error || 'Could not update Cloud VoIP settings.');
+                    }
+                  } catch (err) {
+                    showError('Error', err.message || 'Network error');
+                  } finally {
+                    setVoipSaving(false);
+                  }
+                }}
+              >
+                <CardContent className="space-y-4 pt-5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-600">VoIP Engine</label>
+                      <select
+                        value={voipSettings.voip_provider}
+                        onChange={(e) => setVoipSettings(prev => ({ ...prev, voip_provider: e.target.value }))}
+                        className="w-full h-9 rounded-md border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800"
+                      >
+                        <option value="freeswitch">Self-Hosted FreeSWITCH</option>
+                        <option value="asterisk">Self-Hosted Asterisk</option>
+                        <option value="custom_webhook">Custom SIP HTTP Bridge</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-600">Assigned Virtual DID Number</label>
+                      <Input
+                        value={voipSettings.voip_did_number}
+                        onChange={(e) => setVoipSettings(prev => ({ ...prev, voip_did_number: e.target.value }))}
+                        placeholder="e.g. +911615001234"
+                        className="bg-slate-50 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-600">VoIP Bridge Server URL</label>
+                      <Input
+                        value={voipSettings.voip_server_url}
+                        onChange={(e) => setVoipSettings(prev => ({ ...prev, voip_server_url: e.target.value }))}
+                        placeholder="e.g. https://voip.yourdomain.com:4050"
+                        className="bg-slate-50 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-600">Dialplan Context</label>
+                      <Input
+                        value={voipSettings.voip_dialplan_context}
+                        onChange={(e) => setVoipSettings(prev => ({ ...prev, voip_dialplan_context: e.target.value }))}
+                        placeholder="crm-outbound"
+                        className="bg-slate-50 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-600">Bridge API Key</label>
+                      <Input
+                        type="password"
+                        value={voipSettings.voip_api_key}
+                        onChange={(e) => setVoipSettings(prev => ({ ...prev, voip_api_key: e.target.value }))}
+                        placeholder="API key sent to VoIP bridge"
+                        className="bg-slate-50 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-600">Webhook Secret (`x-voip-secret`)</label>
+                      <Input
+                        value={voipSettings.voip_webhook_secret}
+                        onChange={(e) => setVoipSettings(prev => ({ ...prev, voip_webhook_secret: e.target.value }))}
+                        placeholder="Secret header expected by CRM webhook"
+                        className="bg-slate-50 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-800">CRM Telephony Webhook Endpoint</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-[11px]"
+                        onClick={() => {
+                          const url = `${typeof window !== 'undefined' ? window.location.origin : ''}/api/calls/voip/webhook`;
+                          navigator.clipboard.writeText(url);
+                          setCopiedVoipWebhook(true);
+                          setTimeout(() => setCopiedVoipWebhook(false), 2000);
+                        }}
+                      >
+                        {copiedVoipWebhook ? <><Check className="h-3 w-3 mr-1 text-emerald-600" /> Copied</> : <><Copy className="h-3 w-3 mr-1" /> Copy URL</>}
+                      </Button>
+                    </div>
+                    <code className="block text-[11px] bg-white border border-slate-200 rounded px-2.5 py-1.5 text-slate-700 font-mono overflow-x-auto">
+                      {typeof window !== 'undefined' ? `${window.location.origin}/api/calls/voip/webhook` : '/api/calls/voip/webhook'}
+                    </code>
+                    <p className="text-[11px] text-slate-500">
+                      Configure your FreeSWITCH/Asterisk bridge (`voip-server/bridge.js`) to post status events and stereo audio files to this endpoint with header <code>x-voip-secret</code>.
+                    </p>
+                  </div>
+                </CardContent>
+                <CardFooter className="border-t border-slate-100 flex items-center justify-between bg-slate-50/40 py-3">
+                  {voipSaved ? (
+                    <span className="flex items-center gap-1.5 text-xs text-emerald-600 font-medium">
+                      <CheckCircle2 className="h-4 w-4" /> Cloud VoIP settings saved!
+                    </span>
+                  ) : <span />}
+                  <Button type="submit" disabled={voipSaving} className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs">
+                    {voipSaving && <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />}
+                    Save Cloud VoIP Config
+                  </Button>
+                </CardFooter>
+              </form>
             </Card>
           </TabsContent>
         )}

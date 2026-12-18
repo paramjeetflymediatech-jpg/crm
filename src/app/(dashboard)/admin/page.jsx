@@ -15,7 +15,9 @@ import {
   Lock,
   Layers,
   Headphones,
-  Share2
+  Share2,
+  PhoneCall,
+  Server
 } from 'lucide-react';
 import { apiFetch as fetch } from '@/lib/clientApi';
 import { showSuccess, showError, showConfirm, Toast } from '@/lib/sweetalert';
@@ -62,6 +64,58 @@ export default function AdminPage() {
   });
 
   const [saving, setSaving] = useState(false);
+
+  // Super Admin Custom VoIP Provisioning Dialog states
+  const [voipCompany, setVoipCompany] = useState(null);
+  const [voipSaving, setVoipSaving] = useState(false);
+  const [voipForm, setVoipForm] = useState({
+    voip_enabled: false,
+    voip_provider: 'freeswitch',
+    voip_did_number: '',
+    voip_server_url: '',
+    voip_api_key: '',
+    voip_webhook_secret: '',
+    voip_dialplan_context: 'crm-outbound'
+  });
+
+  const openVoipModal = (company) => {
+    setVoipCompany(company);
+    setVoipForm({
+      voip_enabled: Boolean(company.voip_enabled),
+      voip_provider: company.voip_provider || 'freeswitch',
+      voip_did_number: company.voip_did_number || '',
+      voip_server_url: company.voip_server_url || '',
+      voip_api_key: company.voip_api_key || '',
+      voip_webhook_secret: company.voip_webhook_secret || '',
+      voip_dialplan_context: company.voip_dialplan_context || 'crm-outbound'
+    });
+  };
+
+  const handleSaveVoip = async (e) => {
+    e.preventDefault();
+    if (!voipCompany) return;
+    setVoipSaving(true);
+    try {
+      const res = await fetch(`/api/admin/companies/${voipCompany.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(voipForm)
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setVoipCompany(null);
+        fetchData();
+        showSuccess('VoIP Updated', `Cloud VoIP settings saved for ${voipCompany.company_name}.`);
+      } else {
+        showError('Error', data.error || 'Failed to update Cloud VoIP settings.');
+      }
+    } catch (err) {
+      console.error(err);
+      showError('Error', 'An unexpected error occurred.');
+    } finally {
+      setVoipSaving(false);
+    }
+  };
 
   const fetchData = async () => {
     try {
@@ -257,6 +311,7 @@ export default function AdminPage() {
                 <TableHead className="text-slate-500 font-semibold">Contact Domain</TableHead>
                 <TableHead className="text-slate-500 font-semibold">Plan Tier</TableHead>
                 <TableHead className="text-slate-500 font-semibold">Status</TableHead>
+                <TableHead className="text-slate-500 font-semibold">Cloud VoIP</TableHead>
                 <TableHead className="text-slate-500 font-semibold text-center">Leads</TableHead>
                 <TableHead className="text-slate-500 font-semibold text-center">Users</TableHead>
                 <TableHead className="text-slate-500 font-semibold">API Key</TableHead>
@@ -266,7 +321,7 @@ export default function AdminPage() {
             <TableBody>
               {companies.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={8} className="text-center py-10 text-slate-500">
+                  <TableCell colSpan={9} className="text-center py-10 text-slate-500">
                     No company records found in system database.
                   </TableCell>
                 </TableRow>
@@ -290,6 +345,22 @@ export default function AdminPage() {
                         {c.status}
                       </span>
                     </TableCell>
+                    <TableCell className="text-xs">
+                      {c.voip_enabled ? (
+                        <div>
+                          <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                            Enabled ({c.voip_provider || 'freeswitch'})
+                          </span>
+                          {c.voip_did_number && (
+                            <div className="text-[10px] font-mono text-slate-500 mt-0.5">{c.voip_did_number}</div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">
+                          Disabled
+                        </span>
+                      )}
+                    </TableCell>
                     <TableCell className="text-center font-semibold text-slate-700 text-sm">
                       {c.lead_count ?? '—'}
                     </TableCell>
@@ -300,6 +371,14 @@ export default function AdminPage() {
                       {c.api_key.substring(0, 15)}...
                     </TableCell>
                     <TableCell className="text-right space-x-2 whitespace-nowrap">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openVoipModal(c)}
+                        className={`text-xs ${c.voip_enabled ? 'border-emerald-200 bg-emerald-50/60 text-emerald-700 hover:bg-emerald-100' : 'border-slate-200 text-slate-700 hover:bg-slate-50'}`}
+                      >
+                        <PhoneCall className="h-3.5 w-3.5 mr-1" /> VoIP
+                      </Button>
                       <Link href={`/social-media?companyId=${c.id}`}>
                         <Button size="sm" variant="outline" className="border-slate-200 text-xs text-slate-700 hover:bg-slate-50">
                           <Share2 className="h-3.5 w-3.5 mr-1 text-indigo-600" /> Social
@@ -494,6 +573,108 @@ export default function AdminPage() {
               </Button>
               <Button type="submit" disabled={saving} className="bg-indigo-650 hover:bg-indigo-550 text-white">
                 {saving ? 'Provisioning...' : 'Provision Tenant'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* SUPER ADMIN CLOUD VOIP ACCESS DIALOG */}
+      <Dialog open={Boolean(voipCompany)} onOpenChange={(open) => { if (!open) setVoipCompany(null); }}>
+        <DialogContent className="border-slate-200 bg-white text-slate-800 max-w-lg">
+          <DialogHeader className="border-b border-slate-100 pb-3">
+            <DialogTitle className="text-lg font-bold text-slate-900 flex items-center gap-2">
+              <Server className="h-5 w-5 text-emerald-600" />
+              Cloud VoIP Access — {voipCompany?.company_name}
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleSaveVoip} className="space-y-4 pt-2">
+            <label className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 cursor-pointer">
+              <div>
+                <p className="text-xs font-bold text-slate-800">Enable Cloud VoIP Integration</p>
+                <p className="text-[11px] text-slate-500">Only enabled companies see VoIP Settings & Click-to-Call buttons.</p>
+              </div>
+              <input
+                type="checkbox"
+                checked={voipForm.voip_enabled}
+                onChange={(e) => setVoipForm({ ...voipForm, voip_enabled: e.target.checked })}
+                className="h-4 w-4 accent-emerald-600"
+              />
+            </label>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold text-slate-500">VoIP Engine</label>
+                <Select value={voipForm.voip_provider} onValueChange={(val) => setVoipForm({ ...voipForm, voip_provider: val })}>
+                  <SelectTrigger className="border-slate-200 bg-slate-50 text-slate-700 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="border-slate-200 bg-white text-slate-800">
+                    <SelectItem value="freeswitch">Self-Hosted FreeSWITCH</SelectItem>
+                    <SelectItem value="asterisk">Self-Hosted Asterisk</SelectItem>
+                    <SelectItem value="custom_webhook">Custom SIP HTTP Bridge</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold text-slate-500">Assigned DID / Virtual Number</label>
+                <Input
+                  placeholder="e.g. +911615001234"
+                  value={voipForm.voip_did_number}
+                  onChange={(e) => setVoipForm({ ...voipForm, voip_did_number: e.target.value })}
+                  className="border-slate-200 bg-slate-50 text-slate-900 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold text-slate-500">VoIP Bridge Server URL</label>
+                <Input
+                  placeholder="e.g. https://voip.yourdomain.com:4050"
+                  value={voipForm.voip_server_url}
+                  onChange={(e) => setVoipForm({ ...voipForm, voip_server_url: e.target.value })}
+                  className="border-slate-200 bg-slate-50 text-slate-900 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold text-slate-500">Dialplan Context</label>
+                <Input
+                  placeholder="crm-outbound"
+                  value={voipForm.voip_dialplan_context}
+                  onChange={(e) => setVoipForm({ ...voipForm, voip_dialplan_context: e.target.value })}
+                  className="border-slate-200 bg-slate-50 text-slate-900 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold text-slate-500">Bridge API Key</label>
+                <Input
+                  placeholder="Bearer token sent to VoIP server"
+                  value={voipForm.voip_api_key}
+                  onChange={(e) => setVoipForm({ ...voipForm, voip_api_key: e.target.value })}
+                  className="border-slate-200 bg-slate-50 text-slate-900 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold text-slate-500">Webhook Secret (leave blank to auto-generate)</label>
+                <Input
+                  placeholder="Auto-generated if empty"
+                  value={voipForm.voip_webhook_secret}
+                  onChange={(e) => setVoipForm({ ...voipForm, voip_webhook_secret: e.target.value })}
+                  className="border-slate-200 bg-slate-50 text-slate-900 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <DialogFooter className="pt-4 border-t border-slate-100">
+              <Button type="button" variant="ghost" onClick={() => setVoipCompany(null)} className="text-slate-500 hover:text-slate-800 hover:bg-slate-100">
+                Cancel
+              </Button>
+              <Button type="submit" disabled={voipSaving} className="bg-emerald-600 hover:bg-emerald-700 text-white">
+                {voipSaving ? 'Saving...' : 'Save VoIP Config'}
               </Button>
             </DialogFooter>
           </form>

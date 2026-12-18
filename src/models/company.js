@@ -83,6 +83,37 @@ const Company = sequelize.define('Company', {
     type: DataTypes.DATE,
     allowNull: true
   },
+  voip_enabled: {
+    type: DataTypes.BOOLEAN,
+    defaultValue: false,
+    allowNull: false
+  },
+  voip_provider: {
+    type: DataTypes.STRING(32),
+    defaultValue: 'freeswitch',
+    allowNull: false
+  },
+  voip_server_url: {
+    type: DataTypes.STRING(512),
+    allowNull: true
+  },
+  voip_api_key: {
+    type: DataTypes.STRING(255),
+    allowNull: true
+  },
+  voip_webhook_secret: {
+    type: DataTypes.STRING(255),
+    allowNull: true
+  },
+  voip_did_number: {
+    type: DataTypes.STRING(32),
+    allowNull: true
+  },
+  voip_dialplan_context: {
+    type: DataTypes.STRING(64),
+    defaultValue: 'crm-outbound',
+    allowNull: false
+  },
   subscription_plan: {
     type: DataTypes.STRING,
     defaultValue: 'free', // e.g. free, professional, enterprise

@@ -19,7 +19,10 @@ async function handler(request) {
       companyName: company ? company.company_name : 'System Platform',
       avatar: user.avatar,
       companyLogo: company ? company.logo : null,
-      phone: user.phone
+      phone: user.phone,
+      voipEnabled: Boolean(company?.voip_enabled),
+      voipProvider: company?.voip_provider || 'freeswitch',
+      voipDidNumber: company?.voip_did_number || null
     }
   }, {
     headers: {

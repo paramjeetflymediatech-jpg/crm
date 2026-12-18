@@ -151,7 +151,14 @@ async function syncDatabase(force = false) {
       ['whatsapp_welcome_message', 'TEXT NULL'],
       ['whatsapp_default_country_code', "VARCHAR(8) NOT NULL DEFAULT '91'"],
       ['social_sync_interval', "VARCHAR(16) NOT NULL DEFAULT '6h'"],
-      ['last_social_sync_at', 'DATETIME NULL']
+      ['last_social_sync_at', 'DATETIME NULL'],
+      ['voip_enabled', 'TINYINT(1) NOT NULL DEFAULT 0'],
+      ['voip_provider', "VARCHAR(32) NOT NULL DEFAULT 'freeswitch'"],
+      ['voip_server_url', 'VARCHAR(512) NULL'],
+      ['voip_api_key', 'VARCHAR(255) NULL'],
+      ['voip_webhook_secret', 'VARCHAR(255) NULL'],
+      ['voip_did_number', 'VARCHAR(32) NULL'],
+      ['voip_dialplan_context', "VARCHAR(64) NOT NULL DEFAULT 'crm-outbound'"]
     ];
     for (const [colName, definition] of ensureCompanyColumns) {
       const [cols] = await sequelize.query(
@@ -160,6 +167,19 @@ async function syncDatabase(force = false) {
       if (!cols || cols.length === 0) {
         await sequelize.query(`ALTER TABLE companies ADD COLUMN \`${colName}\` ${definition}`);
         console.log(`Added missing column companies.${colName}`);
+      }
+    }
+
+    const ensureCallLogColumns = [
+      ['provider', "VARCHAR(32) NOT NULL DEFAULT 'manual'"]
+    ];
+    for (const [colName, definition] of ensureCallLogColumns) {
+      const [cols] = await sequelize.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'call_logs' AND COLUMN_NAME = '${colName}'`
+      );
+      if (!cols || cols.length === 0) {
+        await sequelize.query(`ALTER TABLE call_logs ADD COLUMN \`${colName}\` ${definition}`);
+        console.log(`Added missing column call_logs.${colName}`);
       }
     }
 
