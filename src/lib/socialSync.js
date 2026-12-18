@@ -353,6 +353,29 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
   return { videoViewsById, videoById, videoObjects };
 }
 
+async function fetchFacebookVideoPostEngagement(pageId, vid, accessToken) {
+  const candidatePostId = vid.post_id ? String(vid.post_id) : `${pageId}_${vid.id}`;
+  const fields = 'id,message,permalink_url,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0)';
+  try {
+    const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(candidatePostId)}?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(accessToken)}`;
+    const { ok, data } = await fetchJsonWithTimeout(url, {}, 7000);
+    if (ok && data && !data.error) {
+      return {
+        postId: String(data.id || candidatePostId),
+        reactions: Number(data.reactions?.summary?.total_count || 0),
+        likes: Number(data.likes?.summary?.total_count || 0),
+        comments: Number(data.comments?.summary?.total_count || 0),
+        shares: Number(data.shares?.count || 0),
+        message: data.message || null,
+        permalinkUrl: data.permalink_url || null
+      };
+    }
+  } catch {
+    // Fallback cleanly if /{pageId}_{videoId} post node is unavailable
+  }
+  return null;
+}
+
 async function fetchFacebookPageLevelViews(pageId, accessToken) {
   for (const metric of ['page_media_view', 'page_views_total', 'page_impressions']) {
     try {
@@ -545,13 +568,14 @@ async function gatherCompanyMetaTokens(companyId, primaryAccount = null) {
 
 async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetIgUserIds = [], explicitAdAccountIds = [], fullHistory = false } = {}) {
   const byFbStoryId = new Map();
+  const byFbVideoId = new Map();
   const byIgMediaId = new Map();
   const byIgShortcode = new Map();
   const warning = { message: null };
 
   const cleanTokens = tokens.map(t => String(t || '').replace(/\s+/g, '')).filter(Boolean);
   if (cleanTokens.length === 0) {
-    return { byFbStoryId, byIgMediaId, byIgShortcode, adAccountsScanned: 0, adsMatched: 0, warning: null };
+    return { byFbStoryId, byFbVideoId, byIgMediaId, byIgShortcode, adAccountsScanned: 0, adsMatched: 0, warning: null };
   }
 
   const pageIdSet = new Set(Array.from(targetPageIds).filter(Boolean).map(String));
@@ -593,7 +617,7 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
   }
 
   const adAccounts = Array.from(adAccountTokenMap.values()).slice(0, 15);
-  const maxPagesPerAdAcc = fullHistory ? 8 : 3;
+  const maxPagesPerAdAcc = fullHistory ? 10 : 6;
   const creativeFields = 'id,name,status,effective_status,created_time,creative{effective_object_story_id,effective_instagram_media_id,effective_instagram_story_id,instagram_permalink_url,object_story_spec,thumbnail_url,image_url,body,title}';
 
   const seenAdIds = new Set();
@@ -684,6 +708,7 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
             const storyPageId = storyId && storyId.includes('_')
               ? storyId.split('_')[0]
               : (spec.page_id ? String(spec.page_id) : null);
+            const fbVideoId = spec.video_data?.video_id ? String(spec.video_data.video_id) : null;
 
             const igMediaId = creative.effective_instagram_media_id
               ? String(creative.effective_instagram_media_id)
@@ -723,6 +748,9 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
 
             if (fbMatchesTenant && hasAnyDelivery(fbMetrics)) {
               addBoostMetricsToBucket(byFbStoryId, storyId, adId, fbMetrics, creativeInfo);
+              if (fbVideoId) {
+                addBoostMetricsToBucket(byFbVideoId, fbVideoId, adId, fbMetrics, creativeInfo);
+              }
             }
             if (igMediaId && hasAnyDelivery(igMetrics)) {
               addBoostMetricsToBucket(byIgMediaId, igMediaId, adId, igMetrics, creativeInfo);
@@ -743,6 +771,7 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
 
   return {
     byFbStoryId,
+    byFbVideoId,
     byIgMediaId,
     byIgShortcode,
     adAccountsScanned: adAccounts.length,
@@ -855,7 +884,11 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
 
     const boost = activeBoostMap?.byFbStoryId?.get(storyKey)
       || (targetId ? activeBoostMap?.byFbStoryId?.get(`${pageId}_${targetId}`) : null)
+      || (targetId ? activeBoostMap?.byFbVideoId?.get(targetId) : null)
       || null;
+    if (boost?.creative?.storyId) {
+      seenFbStoryIds.add(String(boost.creative.storyId));
+    }
 
     const isVideo = mediaTypeRaw.includes('video') || mediaTypeRaw.includes('reel') || (targetId && videoViewsById.has(targetId));
 
@@ -946,23 +979,52 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
     syncedCount++;
   }
 
+  // Enrich standalone Facebook Videos/Reels with their backing Page Post reactions, comments & shares
+  const standaloneVideos = videoObjects.filter((vid) => !seenTargetVideoIds.has(String(vid.id)));
+  const standaloneEngagementMap = new Map();
+  for (let i = 0; i < standaloneVideos.length; i += 8) {
+    const chunk = standaloneVideos.slice(i, i + 8);
+    const enriched = await Promise.all(
+      chunk.map(async (vid) => {
+        const res = await fetchFacebookVideoPostEngagement(pageId, vid, token);
+        return { vidId: String(vid.id), res };
+      })
+    );
+    for (const { vidId, res } of enriched) {
+      if (res) standaloneEngagementMap.set(vidId, res);
+    }
+  }
+
   // Upsert any standalone Facebook Videos/Reels not returned in /{pageId}/posts
-  for (const vid of videoObjects) {
-    if (seenTargetVideoIds.has(String(vid.id))) continue;
+  for (const vid of standaloneVideos) {
     const publishedAt = new Date(vid.created_time);
     const reportMonth = formatMonthKey(publishedAt);
     if (!reportMonth) continue;
 
-    const vidStoryKey = `${pageId}_${vid.id}`;
+    const vidKey = String(vid.id);
+    const vidStoryKey = `${pageId}_${vidKey}`;
+    const postNode = standaloneEngagementMap.get(vidKey) || null;
     seenFbStoryIds.add(vidStoryKey);
-    const boost = activeBoostMap?.byFbStoryId?.get(vidStoryKey) || null;
+    if (postNode?.postId) seenFbStoryIds.add(postNode.postId);
+
+    const boost = (postNode?.postId ? activeBoostMap?.byFbStoryId?.get(postNode.postId) : null)
+      || activeBoostMap?.byFbStoryId?.get(vidStoryKey)
+      || activeBoostMap?.byFbVideoId?.get(vidKey)
+      || null;
+    if (boost?.creative?.storyId) seenFbStoryIds.add(String(boost.creative.storyId));
 
     const organicViews = Number(vid.views || 0);
     const organicLikes = Math.max(
       Number(vid.reactions?.summary?.total_count || 0),
-      Number(vid.likes?.summary?.total_count || 0)
+      Number(vid.likes?.summary?.total_count || 0),
+      Number(postNode?.reactions || 0),
+      Number(postNode?.likes || 0)
     );
-    const organicComments = Number(vid.comments?.summary?.total_count || 0);
+    const organicComments = Math.max(
+      Number(vid.comments?.summary?.total_count || 0),
+      Number(postNode?.comments || 0)
+    );
+    const organicShares = Number(postNode?.shares || 0);
 
     const paidLikes = boost?.paidLikes || 0;
     const paidComments = boost?.paidComments || 0;
@@ -972,19 +1034,25 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
     const viewsCount = Math.max(organicViews, paidViews);
     const likesCount = Math.max(organicLikes, paidLikes);
     const commentsCount = Math.max(organicComments, paidComments);
-    const sharesCount = paidShares;
+    const sharesCount = Math.max(organicShares, paidShares);
 
     totalPostViews += viewsCount;
     totalPostLikes += likesCount;
+
+    const resolvedTitle = vid.title || postNode?.message || vid.description || boost?.creative?.title || boost?.creative?.body || '';
+    const rawPermalink = postNode?.permalinkUrl || vid.permalink_url;
+    const resolvedUrl = rawPermalink
+      ? (rawPermalink.startsWith('http') ? rawPermalink : `https://www.facebook.com${rawPermalink}`)
+      : `https://www.facebook.com/${vid.id}`;
 
     await upsertSocialPost({
       company_id: account.company_id,
       social_account_id: account.id,
       platform: 'facebook',
       external_post_id: `video_${vid.id}`,
-      post_url: vid.permalink_url ? (vid.permalink_url.startsWith('http') ? vid.permalink_url : `https://www.facebook.com${vid.permalink_url}`) : `https://www.facebook.com/${vid.id}`,
-      title: vid.title || (vid.description ? vid.description.slice(0, 140) : 'Facebook Video / Reel'),
-      caption: vid.description || null,
+      post_url: resolvedUrl,
+      title: resolvedTitle ? String(resolvedTitle).slice(0, 140) : 'Facebook Video / Reel',
+      caption: postNode?.message || vid.description || null,
       media_type: 'reel',
       thumbnail_url: vid.picture || boost?.creative?.thumbnailUrl || null,
       published_at: publishedAt,
@@ -1002,6 +1070,7 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
         organicComments,
         paidComments,
         sharesCount,
+        organicShares,
         paidShares,
         viewsCount,
         organicViews,
@@ -1434,8 +1503,10 @@ async function syncInstagramAccount(account, { fullHistory = false, boostedAdsMa
     }
     const missingViews = isVideoOrReel && inline.views === null;
     const missingShares = inline.shares === null;
-    const missingEngagementOnRecent = idx < 120 && (inline.totalLikes === null || inline.totalComments === null);
-    if (missingViews || missingShares || missingEngagementOnRecent) {
+    const missingEngagementOnVideoOrRecent = (isVideoOrReel || idx < 120)
+      && (idx < 300)
+      && (inline.totalLikes === null || inline.totalComments === null);
+    if (missingViews || missingShares || missingEngagementOnVideoOrRecent) {
       needLookup.push({ id: String(item.id), isVideoOrReel, inline });
     }
   }
@@ -1924,7 +1995,7 @@ function normalizeSocialUrlMatchKey(platform, rawUrl) {
   const trimmed = String(rawUrl).trim().toLowerCase().split('#')[0].split('?')[0].replace(/\/+$/, '');
   if (!trimmed) return null;
   if (platform === 'instagram') {
-    const m = trimmed.match(/instagram\.com\/(?:p|reel|tv)\/([^/]+)/);
+    const m = trimmed.match(/instagram\.com\/(?:p|reel|reels|tv)\/([^/]+)/);
     if (m && m[1]) return `ig_code:${m[1]}`;
   }
   return trimmed;
