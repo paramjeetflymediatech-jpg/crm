@@ -52,7 +52,7 @@ class SocialApiError extends Error {
   }
 }
 
-async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 15000) {
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 25000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -70,12 +70,32 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 15000) {
     return { ok: res.ok, status: res.status, data };
   } catch (err) {
     if (err.name === 'AbortError') {
-      throw new Error('Request timed out while contacting platform API.');
+      const timeoutErr = new Error('Request timed out while contacting platform API.');
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
     }
     throw err;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchJsonWithRetry(url, options = {}, timeoutMs = 25000, retries = 1) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const result = await fetchJsonWithTimeout(url, options, timeoutMs);
+      if (result.status >= 500 && attempt < retries) continue;
+      return result;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries && (err.isTimeout || err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT')) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
 }
 
 function classifyMetaError(platform, status, data) {
@@ -702,11 +722,11 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let posts = [];
   const postFields = 'id,message,created_time,permalink_url,full_picture,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0),attachments{media_type,type,url,target{id}}';
-  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/posts?fields=${encodeURIComponent(postFields)}&limit=50&access_token=${encodeURIComponent(token)}`;
+  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/posts?fields=${encodeURIComponent(postFields)}&limit=35&access_token=${encodeURIComponent(token)}`;
   let pagesFetched = 0;
 
   while (nextUrl && pagesFetched < maxPages) {
-    const { ok, status, data } = await fetchJsonWithTimeout(nextUrl);
+    const { ok, status, data } = await fetchJsonWithRetry(nextUrl, {}, 30000, 1);
     if (!ok || data.error) {
       throw classifyMetaError('facebook', status, data);
     }
@@ -1251,8 +1271,8 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
   return acc;
 }
 
-function buildIgMediaPageUrl(igUserId, fields, accessToken, afterCursor = null) {
-  let url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent(fields)}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
+function buildIgMediaPageUrl(igUserId, fields, accessToken, afterCursor = null, limit = 25) {
+  let url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(igUserId)}/media?fields=${encodeURIComponent(fields)}&limit=${limit}&access_token=${encodeURIComponent(accessToken)}`;
   if (afterCursor) {
     url += `&after=${encodeURIComponent(afterCursor)}`;
   }
@@ -1291,19 +1311,26 @@ async function syncInstagramAccount(account, { fullHistory = false, boostedAdsMa
   ];
   let tierIdx = 0;
   let afterCursor = null;
-  let nextUrl = buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token);
+  const pageLimitForTier = (idx) => (idx >= fieldTiers.length - 1 ? 50 : 25);
+  let nextUrl = buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token, null, pageLimitForTier(tierIdx));
   let pagesFetched = 0;
 
   while (nextUrl && pagesFetched < maxPages) {
-    let { ok, status, data } = await fetchJsonWithTimeout(nextUrl);
-
-    // If inline insights fails on a mixed feed or older media page, gracefully downgrade field tier on that same page
-    while ((!ok || data?.error) && tierIdx < fieldTiers.length - 1) {
-      tierIdx++;
-      const downgradedUrl = buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token, afterCursor);
-      ({ ok, status, data } = await fetchJsonWithTimeout(downgradedUrl));
+    let res = null;
+    try {
+      res = await fetchJsonWithTimeout(nextUrl, {}, 30000);
+    } catch (pageErr) {
+      if (!pageErr.isTimeout || tierIdx >= fieldTiers.length - 1) throw pageErr;
     }
 
+    // If inline insights fails or times out on a heavy page, gracefully downgrade field tier on that same page
+    while ((!res || !res.ok || res.data?.error) && tierIdx < fieldTiers.length - 1) {
+      tierIdx = !res ? fieldTiers.length - 1 : tierIdx + 1;
+      const downgradedUrl = buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token, afterCursor, pageLimitForTier(tierIdx));
+      res = await fetchJsonWithRetry(downgradedUrl, {}, 30000, 1);
+    }
+
+    const { ok, status, data } = res;
     if (!ok || data.error) {
       throw classifyMetaError('instagram', status, data);
     }
@@ -1312,7 +1339,7 @@ async function syncInstagramAccount(account, { fullHistory = false, boostedAdsMa
     }
     afterCursor = data.paging?.cursors?.after || null;
     nextUrl = data.paging?.next
-      ? buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token, afterCursor)
+      ? buildIgMediaPageUrl(igUserId, fieldTiers[tierIdx], token, afterCursor, pageLimitForTier(tierIdx))
       : null;
     if (!afterCursor) {
       nextUrl = data.paging?.next || null;
