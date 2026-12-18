@@ -550,7 +550,7 @@ async function testInstagramConnection({ external_account_id, access_token }) {
 
 function extractInlineIgInsights(item) {
   const list = item?.insights?.data;
-  if (!Array.isArray(list)) return { views: null, shares: null, likes: null };
+  if (!Array.isArray(list)) return { views: null, shares: null, likes: null, comments: null };
 
   let views = null;
   for (const preferred of ['total_views', 'views', 'plays', 'impressions', 'reach']) {
@@ -562,9 +562,15 @@ function extractInlineIgInsights(item) {
     }
   }
 
-  const sharesMatch = list.find((m) => m.name === 'shares');
-  const rawShares = sharesMatch?.values?.[0]?.value ?? sharesMatch?.total_value?.value;
-  const shares = typeof rawShares === 'number' ? rawShares : null;
+  let shares = null;
+  for (const preferred of ['total_shares', 'shares']) {
+    const match = list.find((m) => m.name === preferred);
+    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
+    if (typeof val === 'number') {
+      shares = val;
+      break;
+    }
+  }
 
   let likes = null;
   for (const preferred of ['total_likes', 'likes']) {
@@ -576,19 +582,40 @@ function extractInlineIgInsights(item) {
     }
   }
 
-  return { views, shares, likes };
+  let comments = null;
+  for (const preferred of ['total_comments', 'comments']) {
+    const match = list.find((m) => m.name === preferred);
+    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
+    if (typeof val === 'number') {
+      comments = val;
+      break;
+    }
+  }
+
+  return { views, shares, likes, comments };
 }
 
 async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel = true) {
   let views = null;
   let shares = null;
   let likes = null;
+  let comments = null;
   let permissionError = null;
 
-  // 1. Fast combined lookup (includes total_likes/likes for boosted posts when supported)
+  // 1. Fast combined lookup (includes total_* and organic engagement metrics when supported)
   const combinedAttempts = isVideoOrReel
-    ? ['views,shares,reach,likes,total_likes', 'views,shares,reach,likes', 'views,shares,reach']
-    : ['shares,views,likes,total_likes', 'shares,views,likes', 'shares,views'];
+    ? [
+        'views,shares,reach,likes,comments,total_likes,total_comments,total_shares',
+        'views,shares,reach,likes,comments',
+        'views,shares,reach,likes',
+        'views,shares,reach'
+      ]
+    : [
+        'shares,views,likes,comments,total_likes,total_comments,total_shares',
+        'shares,views,likes,comments',
+        'shares,views,likes',
+        'shares,views'
+      ];
 
   for (const combinedMetrics of combinedAttempts) {
     try {
@@ -599,12 +626,13 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
         views = extracted.views;
         shares = extracted.shares;
         likes = extracted.likes;
+        comments = extracted.comments;
         if ((views !== null || !isVideoOrReel) && shares !== null) {
-          return { views, shares, likes, permissionError: null };
+          return { views, shares, likes, comments, permissionError: null };
         }
         break;
       } else if (isMetaInsightPermissionError(data)) {
-        return { views: null, shares: null, likes: null, permissionError: data.error.message };
+        return { views: null, shares: null, likes: null, comments: null, permissionError: data.error.message };
       }
     } catch {
       // Fall back to next metric combination or individual probes
@@ -626,7 +654,7 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
           }
         } else if (isMetaInsightPermissionError(data)) {
           permissionError = data.error.message;
-          return { views, shares, likes, permissionError };
+          return { views, shares, likes, comments, permissionError };
         }
       } catch {
         // Ignore individual metric error and try next metric
@@ -653,7 +681,7 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
     }
   }
 
-  return { views, shares, likes, permissionError };
+  return { views, shares, likes, comments, permissionError };
 }
 
 function buildIgMediaPageUrl(igUserId, fields, accessToken, afterCursor = null) {
@@ -673,8 +701,8 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let mediaItems = [];
   const fieldTiers = [
-    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes,total_likes)',
-    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes)',
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes,comments,total_likes,total_comments,total_shares)',
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes,comments)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count'
   ];
@@ -773,7 +801,7 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     const isVideoOrReel = productType === 'REELS' || item.media_type === 'VIDEO';
 
     const inline = extractInlineIgInsights(item);
-    const fallbackInsight = igInsightsCache.get(String(item.id)) || { views: null, shares: null, likes: null };
+    const fallbackInsight = igInsightsCache.get(String(item.id)) || { views: null, shares: null, likes: null, comments: null };
 
     let viewsCount = 0;
     let isBanner = !isVideoOrReel;
@@ -789,7 +817,9 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
 
     const resolvedInsightLikes = inline.likes !== null ? inline.likes : fallbackInsight.likes;
     const likesCount = Math.max(Number(item.like_count || 0), Number(resolvedInsightLikes || 0));
-    const commentsCount = Number(item.comments_count || 0);
+
+    const resolvedInsightComments = inline.comments !== null ? inline.comments : fallbackInsight.comments;
+    const commentsCount = Math.max(Number(item.comments_count || 0), Number(resolvedInsightComments || 0));
     totalViews += viewsCount;
     totalLikes += likesCount;
 
