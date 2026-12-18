@@ -602,16 +602,16 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
   let comments = null;
   let permissionError = null;
 
-  // 1. Fast combined lookup (includes total_* and organic engagement metrics when supported)
+  // 1. Fast combined lookup (try total_likes/total_comments cleanly without speculative unsupported metrics)
   const combinedAttempts = isVideoOrReel
     ? [
-        'views,shares,reach,likes,comments,total_likes,total_comments,total_shares',
+        'views,shares,reach,total_likes,total_comments',
         'views,shares,reach,likes,comments',
         'views,shares,reach,likes',
         'views,shares,reach'
       ]
     : [
-        'shares,views,likes,comments,total_likes,total_comments,total_shares',
+        'shares,views,total_likes,total_comments',
         'shares,views,likes,comments',
         'shares,views,likes',
         'shares,views'
@@ -627,7 +627,7 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
         shares = extracted.shares;
         likes = extracted.likes;
         comments = extracted.comments;
-        if ((views !== null || !isVideoOrReel) && shares !== null) {
+        if ((views !== null || !isVideoOrReel) && shares !== null && likes !== null && comments !== null) {
           return { views, shares, likes, comments, permissionError: null };
         }
         break;
@@ -636,6 +636,43 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
       }
     } catch {
       // Fall back to next metric combination or individual probes
+    }
+  }
+
+  // Try standalone total_likes / total_comments if combined lookup skipped them
+  if (likes === null) {
+    for (const m of ['total_likes', 'likes']) {
+      try {
+        const lUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${m}&access_token=${encodeURIComponent(accessToken)}`;
+        const { ok, data } = await fetchJsonWithTimeout(lUrl, {}, 5000);
+        if (ok && Array.isArray(data?.data) && data.data.length > 0) {
+          const val = data.data[0]?.values?.[0]?.value ?? data.data[0]?.total_value?.value;
+          if (typeof val === 'number') {
+            likes = val;
+            break;
+          }
+        }
+      } catch {
+        // ignore unsupported metric
+      }
+    }
+  }
+
+  if (comments === null) {
+    for (const m of ['total_comments', 'comments']) {
+      try {
+        const cUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${m}&access_token=${encodeURIComponent(accessToken)}`;
+        const { ok, data } = await fetchJsonWithTimeout(cUrl, {}, 5000);
+        if (ok && Array.isArray(data?.data) && data.data.length > 0) {
+          const val = data.data[0]?.values?.[0]?.value ?? data.data[0]?.total_value?.value;
+          if (typeof val === 'number') {
+            comments = val;
+            break;
+          }
+        }
+      } catch {
+        // ignore unsupported metric
+      }
     }
   }
 
@@ -701,7 +738,7 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let mediaItems = [];
   const fieldTiers = [
-    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes,comments,total_likes,total_comments,total_shares)',
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,total_likes,total_comments)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes,comments)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count'
@@ -747,10 +784,12 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   let firstIgPermError = null;
   let igPermissionAbort = false;
 
-  // Fetch per-item insights in parallel chunks of 8 whenever inline insights did not return views or shares
+  // Fetch per-item insights in parallel chunks of 8 whenever inline insights did not return views/shares,
+  // or for recent items (first 60) when total_likes/total_comments were missing inline (e.g. boosted posts).
   const igInsightsCache = new Map();
   const needLookup = [];
-  for (const item of mediaItems) {
+  for (let idx = 0; idx < mediaItems.length; idx++) {
+    const item = mediaItems[idx];
     const productType = (item.media_product_type || item.media_type || 'POST').toUpperCase();
     const isVideoOrReel = productType === 'REELS' || item.media_type === 'VIDEO';
     const inline = extractInlineIgInsights(item);
@@ -759,7 +798,8 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     }
     const missingViews = isVideoOrReel && inline.views === null;
     const missingShares = inline.shares === null;
-    if (missingViews || missingShares) {
+    const missingEngagementOnRecent = idx < 60 && (inline.likes === null || inline.comments === null);
+    if (missingViews || missingShares || missingEngagementOnRecent) {
       needLookup.push({ id: String(item.id), isVideoOrReel, inline });
     }
   }
