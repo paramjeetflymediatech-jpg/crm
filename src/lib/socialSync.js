@@ -182,8 +182,12 @@ async function testFacebookConnection({ external_account_id, access_token }) {
     });
   }
 
+  const cleanedRawToken = String(access_token || '').replace(/\s+/g, '');
   const cleanPageId = external_account_id.trim();
-  const effectiveToken = await resolveFacebookPageToken(cleanPageId, access_token);
+  const effectiveToken = await resolveFacebookPageToken(cleanPageId, cleanedRawToken);
+  const preservedUserToken = (effectiveToken && cleanedRawToken && effectiveToken !== cleanedRawToken)
+    ? cleanedRawToken
+    : null;
 
   const fields = 'id,name,fan_count,followers_count,link,picture{url},instagram_business_account{id,username,name,followers_count,media_count,profile_picture_url}';
   const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(cleanPageId)}?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(effectiveToken)}`;
@@ -203,6 +207,7 @@ async function testFacebookConnection({ external_account_id, access_token }) {
   return {
     external_account_id: data.id,
     resolved_access_token: effectiveToken,
+    user_access_token: preservedUserToken,
     account_name: data.name || `Facebook Page ${data.id}`,
     account_url: data.link || `https://www.facebook.com/${data.id}`,
     profile_picture_url: data.picture?.data?.url || null,
@@ -345,12 +350,354 @@ async function fetchFacebookPageLevelViews(pageId, accessToken) {
   return 0;
 }
 
-async function syncFacebookAccount(account, { fullHistory = false } = {}) {
+// ─────────────────────────────────────────────────────────────────────────────
+// Meta Marketing API (Boosted Posts & Ads Manager Insights)
+// ─────────────────────────────────────────────────────────────────────────────
+
+function sumMetaActionValues(actionList, actionType) {
+  if (!Array.isArray(actionList)) return 0;
+  let total = 0;
+  for (const entry of actionList) {
+    if (entry?.action_type === actionType) {
+      total += Number(entry.value || 0);
+    }
+  }
+  return total;
+}
+
+function parseMetaAdInsight(insight) {
+  if (!insight) {
+    return {
+      paidLikes: 0,
+      paidComments: 0,
+      paidShares: 0,
+      paidSaves: 0,
+      paidViews: 0,
+      paidImpressions: 0,
+      paidReach: 0,
+      adSpend: 0
+    };
+  }
+
+  const actions = Array.isArray(insight.actions) ? insight.actions : [];
+  const playActions = Array.isArray(insight.video_play_actions) ? insight.video_play_actions : [];
+
+  // post_reaction covers Like/Love/Care/Wow/Haha/Sad/Angry on the ad; never use `like` (Page Likes).
+  const paidLikes = Math.round(sumMetaActionValues(actions, 'post_reaction'));
+  const paidComments = Math.round(sumMetaActionValues(actions, 'comment'));
+  // `post` is Meta Ads API action_type for Post Shares.
+  const paidShares = Math.round(sumMetaActionValues(actions, 'post'));
+  const paidSaves = Math.round(sumMetaActionValues(actions, 'onsite_conversion.post_save'));
+
+  const paidImpressions = Math.round(Number(insight.impressions || 0));
+  const paidReach = Math.round(Number(insight.reach || 0));
+  const adSpend = Number(Number(insight.spend || 0).toFixed(2));
+
+  const videoPlayViews = Math.round(sumMetaActionValues(playActions, 'video_view'));
+  const threeSecVideoViews = Math.round(sumMetaActionValues(actions, 'video_view'));
+  const resolvedVideoViews = Math.max(videoPlayViews, threeSecVideoViews);
+  const paidViews = resolvedVideoViews > 0 ? resolvedVideoViews : paidImpressions;
+
+  return {
+    paidLikes,
+    paidComments,
+    paidShares,
+    paidSaves,
+    paidViews,
+    paidImpressions,
+    paidReach,
+    adSpend
+  };
+}
+
+function reconcileOrganicAndPaid(organicVal, apiTotalVal, paidVal) {
+  const organic = Math.max(0, Number(organicVal || 0));
+  const paid = Math.max(0, Number(paidVal || 0));
+  if (typeof apiTotalVal === 'number' && Number.isFinite(apiTotalVal)) {
+    // Use Meta's combined total_* when strictly above organic; add paid manually if total_* omitted Ads Manager metrics.
+    if (apiTotalVal > organic) {
+      return Math.max(apiTotalVal, organic, paid);
+    }
+    return paid > 0 ? organic + paid : Math.max(apiTotalVal, organic);
+  }
+  return organic + paid;
+}
+
+function addBoostMetricsToBucket(map, key, adId, metrics, creativeInfo) {
+  if (!key) return;
+  let bucket = map.get(key);
+  if (!bucket) {
+    bucket = {
+      paidLikes: 0,
+      paidComments: 0,
+      paidShares: 0,
+      paidSaves: 0,
+      paidViews: 0,
+      paidImpressions: 0,
+      paidReach: 0,
+      adSpend: 0,
+      adIds: [],
+      adNames: [],
+      creative: creativeInfo
+    };
+    map.set(key, bucket);
+  }
+  if (bucket.adIds.includes(adId)) return;
+
+  bucket.adIds.push(adId);
+  if (creativeInfo.adName && bucket.adNames.length < 5) {
+    bucket.adNames.push(creativeInfo.adName);
+  }
+  bucket.paidLikes += metrics.paidLikes;
+  bucket.paidComments += metrics.paidComments;
+  bucket.paidShares += metrics.paidShares;
+  bucket.paidSaves += metrics.paidSaves;
+  bucket.paidViews += metrics.paidViews;
+  bucket.paidImpressions += metrics.paidImpressions;
+  bucket.paidReach += metrics.paidReach;
+  bucket.adSpend = Number((bucket.adSpend + metrics.adSpend).toFixed(2));
+  if (!bucket.creative?.thumbnailUrl && creativeInfo.thumbnailUrl) {
+    bucket.creative.thumbnailUrl = creativeInfo.thumbnailUrl;
+  }
+  if (!bucket.creative?.body && creativeInfo.body) {
+    bucket.creative.body = creativeInfo.body;
+  }
+  if (!bucket.creative?.title && creativeInfo.title) {
+    bucket.creative.title = creativeInfo.title;
+  }
+}
+
+async function gatherCompanyMetaTokens(companyId, primaryAccount = null) {
+  const tokenSet = [];
+  const adAccountIds = new Set();
+
+  const pushToken = (tok) => {
+    const cleaned = String(tok || '').replace(/\s+/g, '');
+    if (cleaned && !tokenSet.includes(cleaned)) tokenSet.push(cleaned);
+  };
+  const collectAdAccountIds = (meta) => {
+    if (!meta) return;
+    if (meta.ad_account_id) adAccountIds.add(String(meta.ad_account_id).trim());
+    if (Array.isArray(meta.ad_account_ids)) {
+      for (const id of meta.ad_account_ids) {
+        if (id) adAccountIds.add(String(id).trim());
+      }
+    }
+  };
+
+  if (primaryAccount) {
+    pushToken(primaryAccount.metadata?.user_access_token);
+    collectAdAccountIds(primaryAccount.metadata);
+  }
+
+  const companyAccounts = await SocialAccount.findAll({
+    where: {
+      company_id: companyId,
+      is_active: true,
+      platform: { [Op.in]: ['facebook', 'instagram'] }
+    }
+  });
+
+  // Prioritize explicit user tokens & IG tokens (User tokens) over FB Page tokens
+  for (const acc of companyAccounts) {
+    pushToken(acc.metadata?.user_access_token);
+    collectAdAccountIds(acc.metadata);
+  }
+  for (const acc of companyAccounts) {
+    if (acc.platform === 'instagram') pushToken(acc.access_token);
+  }
+
+  const company = await Company.findByPk(companyId, { attributes: ['id', 'facebook_access_token'] });
+  if (company?.facebook_access_token) {
+    pushToken(company.facebook_access_token);
+  }
+
+  for (const acc of companyAccounts) {
+    if (acc.platform === 'facebook') pushToken(acc.access_token);
+  }
+
+  return {
+    tokens: tokenSet,
+    explicitAdAccountIds: Array.from(adAccountIds),
+    companyAccounts
+  };
+}
+
+async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetIgUserIds = [], explicitAdAccountIds = [], fullHistory = false } = {}) {
+  const byFbStoryId = new Map();
+  const byIgMediaId = new Map();
+  const byIgShortcode = new Map();
+  const warning = { message: null };
+
+  const cleanTokens = tokens.map(t => String(t || '').replace(/\s+/g, '')).filter(Boolean);
+  if (cleanTokens.length === 0) {
+    return { byFbStoryId, byIgMediaId, byIgShortcode, adAccountsScanned: 0, adsMatched: 0, warning: null };
+  }
+
+  const pageIdSet = new Set(Array.from(targetPageIds).filter(Boolean).map(String));
+  const igUserIdSet = new Set(Array.from(targetIgUserIds).filter(Boolean).map(String));
+  const adAccountTokenMap = new Map();
+  let workingUserToken = null;
+
+  for (const tok of cleanTokens) {
+    try {
+      const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/me/adaccounts?fields=id,name,account_status&limit=50&access_token=${encodeURIComponent(tok)}`;
+      const { ok, data } = await fetchJsonWithTimeout(url, {}, 8000);
+      if (ok && Array.isArray(data?.data)) {
+        if (!workingUserToken) workingUserToken = tok;
+        for (const adAcc of data.data) {
+          if (adAcc?.id && !adAccountTokenMap.has(String(adAcc.id))) {
+            adAccountTokenMap.set(String(adAcc.id), { id: String(adAcc.id), name: adAcc.name || adAcc.id, token: tok });
+          }
+        }
+        if (adAccountTokenMap.size > 0) break;
+      } else if (data?.error?.code === 200 || data?.error?.code === 10) {
+        if (!warning.message) warning.message = data.error.message;
+      }
+    } catch {
+      // Try next candidate token (e.g., if previous was a Page Access Token)
+    }
+  }
+
+  if (workingUserToken && explicitAdAccountIds.length > 0) {
+    for (const rawId of explicitAdAccountIds) {
+      const normalized = String(rawId).startsWith('act_') ? String(rawId) : `act_${rawId}`;
+      if (!adAccountTokenMap.has(normalized)) {
+        adAccountTokenMap.set(normalized, { id: normalized, name: normalized, token: workingUserToken });
+      }
+    }
+  }
+
+  if (adAccountTokenMap.size === 0) {
+    return { byFbStoryId, byIgMediaId, byIgShortcode, adAccountsScanned: 0, adsMatched: 0, warning: warning.message };
+  }
+
+  const adAccounts = Array.from(adAccountTokenMap.values()).slice(0, 15);
+  const maxPagesPerAdAcc = fullHistory ? 8 : 3;
+  const fields = 'id,name,status,effective_status,created_time,creative{effective_object_story_id,effective_instagram_media_id,effective_instagram_story_id,instagram_permalink_url,object_story_spec,thumbnail_url,image_url,body,title},insights.date_preset(maximum){impressions,reach,spend,actions,video_play_actions}';
+
+  const seenAdIds = new Set();
+  let adsMatched = 0;
+
+  // Scan ad accounts in small batches of 3 to avoid saturating Graph API rate limits
+  for (let idx = 0; idx < adAccounts.length; idx += 3) {
+    const chunk = adAccounts.slice(idx, idx + 3);
+    await Promise.all(chunk.map(async (adAcc) => {
+      let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(adAcc.id)}/ads?fields=${encodeURIComponent(fields)}&limit=100&access_token=${encodeURIComponent(adAcc.token)}`;
+      let pageNum = 0;
+
+      while (nextUrl && pageNum < maxPagesPerAdAcc) {
+        try {
+          const { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 12000);
+          if (!ok || data?.error || !Array.isArray(data?.data)) break;
+
+          for (const ad of data.data) {
+            const adId = String(ad.id || '');
+            if (!adId || seenAdIds.has(adId)) continue;
+
+            const insight = Array.isArray(ad.insights?.data) ? ad.insights.data[0] : null;
+            const parsed = parseMetaAdInsight(insight);
+            const hasDelivery = parsed.paidImpressions > 0 || parsed.adSpend > 0 || parsed.paidLikes > 0 || parsed.paidComments > 0 || parsed.paidShares > 0;
+            if (!hasDelivery) continue;
+
+            const creative = ad.creative || {};
+            const spec = creative.object_story_spec || {};
+            const storyId = creative.effective_object_story_id ? String(creative.effective_object_story_id) : null;
+            const storyPageId = storyId && storyId.includes('_')
+              ? storyId.split('_')[0]
+              : (spec.page_id ? String(spec.page_id) : null);
+
+            const igMediaId = creative.effective_instagram_media_id
+              ? String(creative.effective_instagram_media_id)
+              : (creative.effective_instagram_story_id ? String(creative.effective_instagram_story_id) : null);
+            const igPermalink = creative.instagram_permalink_url ? String(creative.instagram_permalink_url) : null;
+            const igCodeKey = igPermalink ? normalizeSocialUrlMatchKey('instagram', igPermalink) : null;
+            const specIgUserId = spec.instagram_user_id ? String(spec.instagram_user_id) : null;
+
+            const fbMatchesTenant = Boolean(storyId) && (pageIdSet.size === 0 || (storyPageId && pageIdSet.has(storyPageId)));
+            const igMatchesTenantBySpec = (specIgUserId && igUserIdSet.has(specIgUserId)) || (storyPageId && pageIdSet.has(storyPageId));
+            // For published IG media ads without object_story_spec page/ig filter, only expose via unique mediaId/shortcode lookup
+            const igHasIdentity = Boolean(igMediaId || igCodeKey || igMatchesTenantBySpec);
+
+            if (!fbMatchesTenant && !igHasIdentity) continue;
+
+            seenAdIds.add(adId);
+            adsMatched++;
+
+            const creativeInfo = {
+              adId,
+              adName: ad.name || null,
+              adAccountId: adAcc.id,
+              storyId,
+              storyPageId,
+              igMediaId,
+              igPermalink,
+              igCodeKey,
+              specIgUserId,
+              igBelongsToTenantDarkPool: Boolean(igMatchesTenantBySpec),
+              createdTime: ad.created_time || null,
+              title: creative.title || spec.video_data?.title || spec.link_data?.name || null,
+              body: creative.body || spec.video_data?.message || spec.link_data?.message || spec.photo_data?.caption || null,
+              thumbnailUrl: creative.thumbnail_url || creative.image_url || spec.video_data?.image_url || spec.link_data?.picture || null,
+              isVideo: Boolean(spec.video_data || creative.effective_instagram_media_id && parsed.paidViews > 0 && parsed.paidViews !== parsed.paidImpressions)
+            };
+
+            if (fbMatchesTenant) {
+              addBoostMetricsToBucket(byFbStoryId, storyId, adId, parsed, creativeInfo);
+            }
+            if (igMediaId) {
+              addBoostMetricsToBucket(byIgMediaId, igMediaId, adId, parsed, creativeInfo);
+            }
+            if (igCodeKey) {
+              addBoostMetricsToBucket(byIgShortcode, igCodeKey, adId, parsed, creativeInfo);
+            }
+          }
+
+          nextUrl = data.paging?.next || null;
+          pageNum++;
+        } catch {
+          break;
+        }
+      }
+    }));
+  }
+
+  return {
+    byFbStoryId,
+    byIgMediaId,
+    byIgShortcode,
+    adAccountsScanned: adAccounts.length,
+    adsMatched,
+    warning: warning.message
+  };
+}
+
+async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap = null } = {}) {
   const rawToken = (account.access_token || '').replace(/\s+/g, '');
   const pageId = (account.external_account_id || '').trim();
 
   const profile = await testFacebookConnection({ external_account_id: pageId, access_token: rawToken });
   const token = profile.resolved_access_token || rawToken;
+
+  let activeBoostMap = boostedAdsMap;
+  if (!activeBoostMap) {
+    const { tokens, explicitAdAccountIds, companyAccounts } = await gatherCompanyMetaTokens(account.company_id, account);
+    if (profile.user_access_token && !tokens.includes(profile.user_access_token)) {
+      tokens.unshift(profile.user_access_token);
+    }
+    const targetIgIds = [];
+    if (profile.linked_instagram?.id) targetIgIds.push(String(profile.linked_instagram.id));
+    for (const acc of companyAccounts) {
+      if (acc.platform === 'instagram' && acc.external_account_id) targetIgIds.push(String(acc.external_account_id));
+    }
+    activeBoostMap = await fetchMetaBoostedAdsMap({
+      tokens,
+      targetPageIds: [pageId],
+      targetIgUserIds: targetIgIds,
+      explicitAdAccountIds,
+      fullHistory
+    });
+  }
 
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let posts = [];
@@ -380,6 +727,7 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
   let fbInsightWarning = null;
   let fbInsightPermissionAbort = false;
   const seenTargetVideoIds = new Set();
+  const seenFbStoryIds = new Set();
 
   // Pre-collect video posts that need per-post /video insights and resolve them in parallel batches
   const fbViewsCache = new Map();
@@ -422,19 +770,25 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     const targetId = attachment.target?.id ? String(attachment.target.id) : null;
     if (targetId) seenTargetVideoIds.add(targetId);
 
+    const storyKey = String(post.id);
+    seenFbStoryIds.add(storyKey);
+    if (targetId) seenFbStoryIds.add(`${pageId}_${targetId}`);
+
+    const boost = activeBoostMap?.byFbStoryId?.get(storyKey)
+      || (targetId ? activeBoostMap?.byFbStoryId?.get(`${pageId}_${targetId}`) : null)
+      || null;
+
     const isVideo = mediaTypeRaw.includes('video') || mediaTypeRaw.includes('reel') || (targetId && videoViewsById.has(targetId));
 
-    let viewsCount = 0;
-    let isBanner = !isVideo;
+    let organicViews = 0;
+    const isBanner = !isVideo;
 
     if (targetId && videoViewsById.has(targetId)) {
-      viewsCount = videoViewsById.get(targetId) || 0;
-      isBanner = false;
+      organicViews = videoViewsById.get(targetId) || 0;
     } else if (isVideo) {
       const insight = fbViewsCache.get(String(post.id));
       if (insight && insight.views !== null) {
-        viewsCount = insight.views;
-        isBanner = false;
+        organicViews = insight.views;
       }
     }
 
@@ -443,15 +797,27 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     const postLikes = Number(post.likes?.summary?.total_count || 0);
     const videoReactions = Number(matchedVideo?.reactions?.summary?.total_count || 0);
     const videoLikes = Number(matchedVideo?.likes?.summary?.total_count || 0);
-    const likesCount = Math.max(postReactions, postLikes, videoReactions, videoLikes);
+    const organicLikes = Math.max(postReactions, postLikes, videoReactions, videoLikes);
 
     const postComments = Number(post.comments?.summary?.total_count || 0);
     const videoComments = Number(matchedVideo?.comments?.summary?.total_count || 0);
-    const commentsCount = Math.max(postComments, videoComments);
-    const sharesCount = Number(post.shares?.count || 0);
+    const organicComments = Math.max(postComments, videoComments);
+    const organicShares = Number(post.shares?.count || 0);
 
-    const resolvedText = post.message || matchedVideo?.title || matchedVideo?.description || '';
-    const resolvedThumb = post.full_picture || matchedVideo?.picture || null;
+    // On published Page posts, Graph API counts already include boost interactions on the shared story;
+    // take Math.max with Ads API insights to avoid double-counting while catching any higher paid counts.
+    const paidLikes = boost?.paidLikes || 0;
+    const paidComments = boost?.paidComments || 0;
+    const paidShares = boost?.paidShares || 0;
+    const paidViews = boost?.paidViews || 0;
+
+    const likesCount = Math.max(organicLikes, paidLikes);
+    const commentsCount = Math.max(organicComments, paidComments);
+    const sharesCount = Math.max(organicShares, paidShares);
+    const viewsCount = Math.max(organicViews, paidViews);
+
+    const resolvedText = post.message || matchedVideo?.title || matchedVideo?.description || boost?.creative?.body || boost?.creative?.title || '';
+    const resolvedThumb = post.full_picture || matchedVideo?.picture || boost?.creative?.thumbnailUrl || null;
 
     totalPostViews += viewsCount;
     totalPostLikes += likesCount;
@@ -472,8 +838,30 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
       views_count: viewsCount,
       comments_count: commentsCount,
       shares_count: sharesCount,
-      is_banner: isBanner,
-      raw_metrics: { likesCount, postReactions, postLikes, videoReactions, videoLikes, commentsCount, sharesCount, viewsCount, mediaTypeRaw, targetId },
+      is_banner: isBanner && viewsCount === 0,
+      raw_metrics: {
+        likesCount,
+        organicLikes,
+        paidLikes,
+        postReactions,
+        postLikes,
+        videoReactions,
+        videoLikes,
+        commentsCount,
+        organicComments,
+        paidComments,
+        sharesCount,
+        organicShares,
+        paidShares,
+        viewsCount,
+        organicViews,
+        paidViews,
+        paidImpressions: boost?.paidImpressions || 0,
+        adSpend: boost?.adSpend || 0,
+        isBoosted: Boolean(boost),
+        mediaTypeRaw,
+        targetId
+      },
       last_synced_at: now
     });
     syncedCount++;
@@ -486,12 +874,27 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     const reportMonth = formatMonthKey(publishedAt);
     if (!reportMonth) continue;
 
-    const viewsCount = Number(vid.views || 0);
-    const likesCount = Math.max(
+    const vidStoryKey = `${pageId}_${vid.id}`;
+    seenFbStoryIds.add(vidStoryKey);
+    const boost = activeBoostMap?.byFbStoryId?.get(vidStoryKey) || null;
+
+    const organicViews = Number(vid.views || 0);
+    const organicLikes = Math.max(
       Number(vid.reactions?.summary?.total_count || 0),
       Number(vid.likes?.summary?.total_count || 0)
     );
-    const commentsCount = Number(vid.comments?.summary?.total_count || 0);
+    const organicComments = Number(vid.comments?.summary?.total_count || 0);
+
+    const paidLikes = boost?.paidLikes || 0;
+    const paidComments = boost?.paidComments || 0;
+    const paidShares = boost?.paidShares || 0;
+    const paidViews = boost?.paidViews || 0;
+
+    const viewsCount = Math.max(organicViews, paidViews);
+    const likesCount = Math.max(organicLikes, paidLikes);
+    const commentsCount = Math.max(organicComments, paidComments);
+    const sharesCount = paidShares;
+
     totalPostViews += viewsCount;
     totalPostLikes += likesCount;
 
@@ -504,18 +907,94 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
       title: vid.title || (vid.description ? vid.description.slice(0, 140) : 'Facebook Video / Reel'),
       caption: vid.description || null,
       media_type: 'reel',
-      thumbnail_url: vid.picture || null,
+      thumbnail_url: vid.picture || boost?.creative?.thumbnailUrl || null,
       published_at: publishedAt,
       report_month: reportMonth,
       likes_count: likesCount,
       views_count: viewsCount,
       comments_count: commentsCount,
-      shares_count: 0,
+      shares_count: sharesCount,
       is_banner: false,
-      raw_metrics: { likesCount, commentsCount, viewsCount, fromVideosEdge: true },
+      raw_metrics: {
+        likesCount,
+        organicLikes,
+        paidLikes,
+        commentsCount,
+        organicComments,
+        paidComments,
+        sharesCount,
+        paidShares,
+        viewsCount,
+        organicViews,
+        paidViews,
+        paidImpressions: boost?.paidImpressions || 0,
+        adSpend: boost?.adSpend || 0,
+        isBoosted: Boolean(boost),
+        fromVideosEdge: true
+      },
       last_synced_at: now
     });
     syncedCount++;
+  }
+
+  // Upsert unpublished / dark boosted Facebook ads belonging to this Page
+  if (activeBoostMap?.byFbStoryId) {
+    for (const [storyId, boost] of activeBoostMap.byFbStoryId.entries()) {
+      if (seenFbStoryIds.has(storyId)) continue;
+      if (boost.creative?.storyPageId && boost.creative.storyPageId !== pageId) continue;
+
+      const publishedAt = boost.creative?.createdTime ? new Date(boost.creative.createdTime) : now;
+      const reportMonth = formatMonthKey(publishedAt) || formatMonthKey(now);
+      if (!reportMonth) continue;
+
+      const caption = boost.creative?.body || null;
+      const titleText = boost.creative?.title || caption || boost.adNames?.[0] || 'Facebook Boosted Ad';
+      const isDarkVideo = Boolean(boost.creative?.isVideo);
+
+      totalPostViews += boost.paidViews;
+      totalPostLikes += boost.paidLikes;
+
+      await upsertSocialPost({
+        company_id: account.company_id,
+        social_account_id: account.id,
+        platform: 'facebook',
+        external_post_id: storyId,
+        post_url: `https://www.facebook.com/${storyId}`,
+        title: String(titleText).slice(0, 140),
+        caption,
+        media_type: isDarkVideo ? 'video' : 'banner',
+        thumbnail_url: boost.creative?.thumbnailUrl || null,
+        published_at: publishedAt,
+        report_month: reportMonth,
+        likes_count: boost.paidLikes,
+        views_count: boost.paidViews,
+        comments_count: boost.paidComments,
+        shares_count: boost.paidShares,
+        is_banner: !isDarkVideo && boost.paidViews === 0,
+        raw_metrics: {
+          likesCount: boost.paidLikes,
+          organicLikes: 0,
+          paidLikes: boost.paidLikes,
+          commentsCount: boost.paidComments,
+          organicComments: 0,
+          paidComments: boost.paidComments,
+          sharesCount: boost.paidShares,
+          organicShares: 0,
+          paidShares: boost.paidShares,
+          viewsCount: boost.paidViews,
+          organicViews: 0,
+          paidViews: boost.paidViews,
+          paidImpressions: boost.paidImpressions,
+          adSpend: boost.adSpend,
+          adIds: boost.adIds,
+          adNames: boost.adNames,
+          isBoosted: true,
+          isDarkPost: true
+        },
+        last_synced_at: now
+      });
+      syncedCount++;
+    }
   }
 
   const finalPageViews = totalPostViews > 0 ? totalPostViews : await fetchFacebookPageLevelViews(pageId, token);
@@ -535,8 +1014,10 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     last_error_message: null,
     metadata: {
       ...(account.metadata || {}),
+      ...(profile.user_access_token ? { user_access_token: profile.user_access_token } : {}),
       linked_instagram: profile.linked_instagram || null,
-      insight_warning: fbInsightWarning
+      insight_warning: fbInsightWarning,
+      ads_sync_warning: activeBoostMap?.warning || null
     }
   });
 
@@ -585,72 +1066,101 @@ async function testInstagramConnection({ external_account_id, access_token }) {
   };
 }
 
+function pickIgInsightMetric(list, names) {
+  for (const name of names) {
+    const match = list.find((m) => m.name === name);
+    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
+    if (typeof val === 'number') return val;
+  }
+  return null;
+}
+
 function extractInlineIgInsights(item) {
   const list = item?.insights?.data;
-  if (!Array.isArray(list)) return { views: null, shares: null, likes: null, comments: null };
-
-  let views = null;
-  for (const preferred of ['total_views', 'views', 'plays', 'impressions', 'reach']) {
-    const match = list.find((m) => m.name === preferred);
-    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
-    if (typeof val === 'number') {
-      views = val;
-      break;
-    }
+  if (!Array.isArray(list)) {
+    return {
+      views: null,
+      organicViews: null,
+      totalViews: null,
+      shares: null,
+      organicShares: null,
+      totalShares: null,
+      likes: null,
+      organicLikes: null,
+      totalLikes: null,
+      comments: null,
+      organicComments: null,
+      totalComments: null
+    };
   }
 
-  let shares = null;
-  for (const preferred of ['total_shares', 'shares']) {
-    const match = list.find((m) => m.name === preferred);
-    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
-    if (typeof val === 'number') {
-      shares = val;
-      break;
-    }
-  }
+  const totalViews = pickIgInsightMetric(list, ['total_views']);
+  const organicViews = pickIgInsightMetric(list, ['views', 'plays', 'impressions', 'reach']);
+  const views = totalViews !== null ? totalViews : organicViews;
 
-  let likes = null;
-  for (const preferred of ['total_likes', 'likes']) {
-    const match = list.find((m) => m.name === preferred);
-    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
-    if (typeof val === 'number') {
-      likes = val;
-      break;
-    }
-  }
+  const totalShares = pickIgInsightMetric(list, ['total_shares']);
+  const organicShares = pickIgInsightMetric(list, ['shares']);
+  const shares = totalShares !== null ? totalShares : organicShares;
 
-  let comments = null;
-  for (const preferred of ['total_comments', 'comments']) {
-    const match = list.find((m) => m.name === preferred);
-    const val = match?.values?.[0]?.value ?? match?.total_value?.value;
-    if (typeof val === 'number') {
-      comments = val;
-      break;
-    }
-  }
+  const totalLikes = pickIgInsightMetric(list, ['total_likes']);
+  const organicLikes = pickIgInsightMetric(list, ['likes']);
+  const likes = totalLikes !== null ? totalLikes : organicLikes;
 
-  return { views, shares, likes, comments };
+  const totalComments = pickIgInsightMetric(list, ['total_comments']);
+  const organicComments = pickIgInsightMetric(list, ['comments']);
+  const comments = totalComments !== null ? totalComments : organicComments;
+
+  return {
+    views,
+    organicViews,
+    totalViews,
+    shares,
+    organicShares,
+    totalShares,
+    likes,
+    organicLikes,
+    totalLikes,
+    comments,
+    organicComments,
+    totalComments
+  };
 }
 
 async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel = true) {
-  let views = null;
-  let shares = null;
-  let likes = null;
-  let comments = null;
-  let permissionError = null;
+  const acc = {
+    views: null,
+    organicViews: null,
+    totalViews: null,
+    shares: null,
+    organicShares: null,
+    totalShares: null,
+    likes: null,
+    organicLikes: null,
+    totalLikes: null,
+    comments: null,
+    organicComments: null,
+    totalComments: null,
+    permissionError: null
+  };
 
-  // 1. Fast combined lookup (try total_likes/total_comments cleanly without speculative unsupported metrics)
+  const mergeExtracted = (extracted) => {
+    for (const k of Object.keys(extracted)) {
+      if (extracted[k] !== null && acc[k] === null) acc[k] = extracted[k];
+    }
+  };
+
+  // 1. Fast combined lookup preferring total_* metrics (organic + boosted) then organic fallbacks
   const combinedAttempts = isVideoOrReel
     ? [
+        'total_views,shares,reach,total_likes,total_comments',
         'views,shares,reach,total_likes,total_comments',
         'views,shares,reach,likes,comments',
-        'views,shares,reach,likes',
         'views,shares,reach'
       ]
     : [
+        'total_views,shares,total_likes,total_comments',
         'shares,views,total_likes,total_comments',
         'shares,views,likes,comments',
-        'shares,views,likes',
         'shares,views'
       ];
 
@@ -659,17 +1169,14 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
       const combinedUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${combinedMetrics}&access_token=${encodeURIComponent(accessToken)}`;
       const { ok, data } = await fetchJsonWithTimeout(combinedUrl, {}, 6000);
       if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-        const extracted = extractInlineIgInsights({ insights: data });
-        views = extracted.views;
-        shares = extracted.shares;
-        likes = extracted.likes;
-        comments = extracted.comments;
-        if ((views !== null || !isVideoOrReel) && shares !== null && likes !== null && comments !== null) {
-          return { views, shares, likes, comments, permissionError: null };
+        mergeExtracted(extractInlineIgInsights({ insights: data }));
+        if ((acc.views !== null || !isVideoOrReel) && acc.shares !== null && acc.likes !== null && acc.comments !== null) {
+          return acc;
         }
         break;
       } else if (isMetaInsightPermissionError(data)) {
-        return { views: null, shares: null, likes: null, comments: null, permissionError: data.error.message };
+        acc.permissionError = data.error.message;
+        return acc;
       }
     } catch {
       // Fall back to next metric combination or individual probes
@@ -677,17 +1184,14 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
   }
 
   // Try standalone total_likes / total_comments if combined lookup skipped them
-  if (likes === null) {
+  if (acc.likes === null) {
     for (const m of ['total_likes', 'likes']) {
       try {
         const lUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${m}&access_token=${encodeURIComponent(accessToken)}`;
         const { ok, data } = await fetchJsonWithTimeout(lUrl, {}, 5000);
         if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-          const val = data.data[0]?.values?.[0]?.value ?? data.data[0]?.total_value?.value;
-          if (typeof val === 'number') {
-            likes = val;
-            break;
-          }
+          mergeExtracted(extractInlineIgInsights({ insights: data }));
+          if (acc.likes !== null) break;
         }
       } catch {
         // ignore unsupported metric
@@ -695,17 +1199,14 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
     }
   }
 
-  if (comments === null) {
+  if (acc.comments === null) {
     for (const m of ['total_comments', 'comments']) {
       try {
         const cUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${m}&access_token=${encodeURIComponent(accessToken)}`;
         const { ok, data } = await fetchJsonWithTimeout(cUrl, {}, 5000);
         if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-          const val = data.data[0]?.values?.[0]?.value ?? data.data[0]?.total_value?.value;
-          if (typeof val === 'number') {
-            comments = val;
-            break;
-          }
+          mergeExtracted(extractInlineIgInsights({ insights: data }));
+          if (acc.comments !== null) break;
         }
       } catch {
         // ignore unsupported metric
@@ -713,22 +1214,18 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
     }
   }
 
-  // 2. Fallback views probe for Reels/Videos (skip for static banners if combined wasn't supported)
-  if (isVideoOrReel && views === null) {
-    for (const metric of ['views', 'plays', 'impressions', 'reach']) {
+  // 2. Fallback views probe for Reels/Videos
+  if (isVideoOrReel && acc.views === null) {
+    for (const metric of ['total_views', 'views', 'plays', 'impressions', 'reach']) {
       try {
         const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${metric}&access_token=${encodeURIComponent(accessToken)}`;
         const { ok, data } = await fetchJsonWithTimeout(url, {}, 6000);
         if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-          const entry = data.data[0];
-          const val = entry?.values?.[0]?.value ?? entry?.total_value?.value;
-          if (typeof val === 'number') {
-            views = val;
-            break;
-          }
+          mergeExtracted(extractInlineIgInsights({ insights: data }));
+          if (acc.views !== null) break;
         } else if (isMetaInsightPermissionError(data)) {
-          permissionError = data.error.message;
-          return { views, shares, likes, comments, permissionError };
+          acc.permissionError = data.error.message;
+          return acc;
         }
       } catch {
         // Ignore individual metric error and try next metric
@@ -737,25 +1234,21 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
   }
 
   // 3. Fallback shares probe across Reels/Videos/Carousels/Posts
-  if (shares === null) {
+  if (acc.shares === null) {
     try {
       const shareUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=shares&access_token=${encodeURIComponent(accessToken)}`;
       const { ok, data } = await fetchJsonWithTimeout(shareUrl, {}, 6000);
       if (ok && Array.isArray(data?.data) && data.data.length > 0) {
-        const entry = data.data[0];
-        const val = entry?.values?.[0]?.value ?? entry?.total_value?.value;
-        if (typeof val === 'number') {
-          shares = val;
-        }
+        mergeExtracted(extractInlineIgInsights({ insights: data }));
       } else if (isMetaInsightPermissionError(data)) {
-        permissionError = data.error.message;
+        acc.permissionError = data.error.message;
       }
     } catch {
       // Shares insight is unsupported for some legacy media items
     }
   }
 
-  return { views, shares, likes, comments, permissionError };
+  return acc;
 }
 
 function buildIgMediaPageUrl(igUserId, fields, accessToken, afterCursor = null) {
@@ -766,15 +1259,31 @@ function buildIgMediaPageUrl(igUserId, fields, accessToken, afterCursor = null) 
   return url;
 }
 
-async function syncInstagramAccount(account, { fullHistory = false } = {}) {
+async function syncInstagramAccount(account, { fullHistory = false, boostedAdsMap = null } = {}) {
   const token = (account.access_token || '').replace(/\s+/g, '');
   const igUserId = (account.external_account_id || '').trim();
 
   const profile = await testInstagramConnection({ external_account_id: igUserId, access_token: token });
 
+  let activeBoostMap = boostedAdsMap;
+  if (!activeBoostMap) {
+    const { tokens, explicitAdAccountIds, companyAccounts } = await gatherCompanyMetaTokens(account.company_id, account);
+    const targetPageIds = companyAccounts
+      .filter(a => a.platform === 'facebook' && a.external_account_id)
+      .map(a => String(a.external_account_id));
+    activeBoostMap = await fetchMetaBoostedAdsMap({
+      tokens,
+      targetPageIds,
+      targetIgUserIds: [igUserId],
+      explicitAdAccountIds,
+      fullHistory
+    });
+  }
+
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let mediaItems = [];
   const fieldTiers = [
+    'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(total_views,views,reach,shares,total_likes,total_comments)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,total_likes,total_comments)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach,shares,likes,comments)',
     'id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count,insights.metric(views,reach)',
@@ -820,6 +1329,8 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
   let igPermErrorCount = 0;
   let firstIgPermError = null;
   let igPermissionAbort = false;
+  const seenIgMediaIds = new Set();
+  const seenIgCodeKeys = new Set();
 
   // Fetch per-item insights in parallel chunks of 8 whenever inline insights did not return views/shares,
   // or for recent items (first 60) when total_likes/total_comments were missing inline (e.g. boosted posts).
@@ -835,7 +1346,7 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     }
     const missingViews = isVideoOrReel && inline.views === null;
     const missingShares = inline.shares === null;
-    const missingEngagementOnRecent = idx < 60 && (inline.likes === null || inline.comments === null);
+    const missingEngagementOnRecent = idx < 60 && (inline.totalLikes === null || inline.totalComments === null);
     if (missingViews || missingShares || missingEngagementOnRecent) {
       needLookup.push({ id: String(item.id), isVideoOrReel, inline });
     }
@@ -874,29 +1385,60 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     const reportMonth = formatMonthKey(publishedAt);
     if (!reportMonth) continue;
 
+    const mediaIdStr = String(item.id);
+    const codeKey = item.permalink ? normalizeSocialUrlMatchKey('instagram', item.permalink) : null;
+    seenIgMediaIds.add(mediaIdStr);
+    if (codeKey) seenIgCodeKeys.add(codeKey);
+
+    const boost = activeBoostMap?.byIgMediaId?.get(mediaIdStr)
+      || (codeKey ? activeBoostMap?.byIgShortcode?.get(codeKey) : null)
+      || null;
+
     const productType = (item.media_product_type || item.media_type || 'POST').toUpperCase();
     const isVideoOrReel = productType === 'REELS' || item.media_type === 'VIDEO';
 
     const inline = extractInlineIgInsights(item);
-    const fallbackInsight = igInsightsCache.get(String(item.id)) || { views: null, shares: null, likes: null, comments: null };
+    const fallbackInsight = igInsightsCache.get(mediaIdStr) || {};
+
+    const organicLikes = Math.max(
+      Number(item.like_count || 0),
+      Number(inline.organicLikes ?? fallbackInsight.organicLikes ?? 0)
+    );
+    const apiTotalLikes = inline.totalLikes !== null ? inline.totalLikes : (fallbackInsight.totalLikes ?? null);
+    const paidLikes = boost?.paidLikes || 0;
+    const likesCount = reconcileOrganicAndPaid(organicLikes, apiTotalLikes, paidLikes);
+
+    const organicComments = Math.max(
+      Number(item.comments_count || 0),
+      Number(inline.organicComments ?? fallbackInsight.organicComments ?? 0)
+    );
+    const apiTotalComments = inline.totalComments !== null ? inline.totalComments : (fallbackInsight.totalComments ?? null);
+    const paidComments = boost?.paidComments || 0;
+    const commentsCount = reconcileOrganicAndPaid(organicComments, apiTotalComments, paidComments);
+
+    const organicShares = Number(inline.organicShares ?? fallbackInsight.organicShares ?? 0);
+    const apiTotalShares = inline.totalShares !== null ? inline.totalShares : (fallbackInsight.totalShares ?? null);
+    const paidShares = boost?.paidShares || 0;
+    const sharesCount = reconcileOrganicAndPaid(organicShares, apiTotalShares, paidShares);
+
+    const organicViews = Number(inline.organicViews ?? fallbackInsight.organicViews ?? 0);
+    const apiTotalViews = inline.totalViews !== null ? inline.totalViews : (fallbackInsight.totalViews ?? null);
+    const paidViews = boost?.paidViews || 0;
+    const resolvedViews = reconcileOrganicAndPaid(organicViews, apiTotalViews, paidViews);
 
     let viewsCount = 0;
     let isBanner = !isVideoOrReel;
-    const resolvedViews = inline.views !== null ? inline.views : fallbackInsight.views;
-    if (resolvedViews !== null) {
+    if (resolvedViews > 0 || inline.views !== null || fallbackInsight.views !== null || paidViews > 0) {
       viewsCount = resolvedViews;
       if (viewsCount > 0 || isVideoOrReel) isBanner = false;
     }
 
-    const sharesCount = Number(
-      inline.shares !== null ? inline.shares : (fallbackInsight.shares ?? 0)
+    const isBoosted = Boolean(
+      boost
+      || (apiTotalLikes !== null && apiTotalLikes > organicLikes)
+      || (apiTotalViews !== null && apiTotalViews > organicViews)
     );
 
-    const resolvedInsightLikes = inline.likes !== null ? inline.likes : fallbackInsight.likes;
-    const likesCount = Math.max(Number(item.like_count || 0), Number(resolvedInsightLikes || 0));
-
-    const resolvedInsightComments = inline.comments !== null ? inline.comments : fallbackInsight.comments;
-    const commentsCount = Math.max(Number(item.comments_count || 0), Number(resolvedInsightComments || 0));
     totalViews += viewsCount;
     totalLikes += likesCount;
 
@@ -912,7 +1454,7 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
       company_id: account.company_id,
       social_account_id: account.id,
       platform: 'instagram',
-      external_post_id: String(item.id),
+      external_post_id: mediaIdStr,
       post_url: item.permalink || null,
       title: item.caption ? item.caption.slice(0, 140) : `Instagram ${mappedType}`,
       caption: item.caption || null,
@@ -925,10 +1467,89 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
       comments_count: commentsCount,
       shares_count: sharesCount,
       is_banner: isBanner,
-      raw_metrics: { likesCount, commentsCount, sharesCount, viewsCount, productType, mediaType: item.media_type },
+      raw_metrics: {
+        likesCount,
+        organicLikes,
+        paidLikes: paidLikes || Math.max(0, likesCount - organicLikes),
+        commentsCount,
+        organicComments,
+        paidComments: paidComments || Math.max(0, commentsCount - organicComments),
+        sharesCount,
+        organicShares,
+        paidShares,
+        viewsCount,
+        organicViews,
+        paidViews: paidViews || Math.max(0, viewsCount - organicViews),
+        paidImpressions: boost?.paidImpressions || 0,
+        adSpend: boost?.adSpend || 0,
+        isBoosted,
+        productType,
+        mediaType: item.media_type
+      },
       last_synced_at: now
     });
     syncedCount++;
+  }
+
+  // Upsert any boosted Instagram media/dark ads owned by this tenant not returned in /{igUserId}/media
+  if (activeBoostMap?.byIgMediaId) {
+    for (const [igIdKey, boost] of activeBoostMap.byIgMediaId.entries()) {
+      if (seenIgMediaIds.has(igIdKey)) continue;
+      if (boost.creative?.igCodeKey && seenIgCodeKeys.has(boost.creative.igCodeKey)) continue;
+      if (!boost.creative?.igBelongsToTenantDarkPool) continue;
+
+      const publishedAt = boost.creative?.createdTime ? new Date(boost.creative.createdTime) : now;
+      const reportMonth = formatMonthKey(publishedAt) || formatMonthKey(now);
+      if (!reportMonth) continue;
+
+      const caption = boost.creative?.body || null;
+      const titleText = boost.creative?.title || caption || boost.adNames?.[0] || 'Instagram Boosted Ad';
+      const isDarkVideo = Boolean(boost.creative?.isVideo);
+
+      totalViews += boost.paidViews;
+      totalLikes += boost.paidLikes;
+
+      await upsertSocialPost({
+        company_id: account.company_id,
+        social_account_id: account.id,
+        platform: 'instagram',
+        external_post_id: igIdKey,
+        post_url: boost.creative?.igPermalink || null,
+        title: String(titleText).slice(0, 140),
+        caption,
+        media_type: isDarkVideo ? 'reel' : 'banner',
+        thumbnail_url: boost.creative?.thumbnailUrl || null,
+        published_at: publishedAt,
+        report_month: reportMonth,
+        likes_count: boost.paidLikes,
+        views_count: boost.paidViews,
+        comments_count: boost.paidComments,
+        shares_count: boost.paidShares,
+        is_banner: !isDarkVideo && boost.paidViews === 0,
+        raw_metrics: {
+          likesCount: boost.paidLikes,
+          organicLikes: 0,
+          paidLikes: boost.paidLikes,
+          commentsCount: boost.paidComments,
+          organicComments: 0,
+          paidComments: boost.paidComments,
+          sharesCount: boost.paidShares,
+          organicShares: 0,
+          paidShares: boost.paidShares,
+          viewsCount: boost.paidViews,
+          organicViews: 0,
+          paidViews: boost.paidViews,
+          paidImpressions: boost.paidImpressions,
+          adSpend: boost.adSpend,
+          adIds: boost.adIds,
+          adNames: boost.adNames,
+          isBoosted: true,
+          isDarkPost: true
+        },
+        last_synced_at: now
+      });
+      syncedCount++;
+    }
   }
 
   await account.update({
@@ -947,7 +1568,8 @@ async function syncInstagramAccount(account, { fullHistory = false } = {}) {
     last_error_message: null,
     metadata: {
       ...(account.metadata || {}),
-      insight_warning: igInsightWarning
+      insight_warning: igInsightWarning,
+      ads_sync_warning: activeBoostMap?.warning || null
     }
   });
 
@@ -1439,16 +2061,16 @@ async function testAccountConnection(platform, credentials) {
   throw new SocialApiError(`Unsupported platform: ${platform}`, { platform, code: 'UNSUPPORTED_PLATFORM', httpStatus: 400 });
 }
 
-async function syncSingleSocialAccount(account, triggerType = 'manual', { fullHistory = false } = {}) {
+async function syncSingleSocialAccount(account, triggerType = 'manual', { fullHistory = false, boostedAdsMap = null } = {}) {
   const startedAt = new Date();
   let result = null;
   let error = null;
 
   try {
     if (account.platform === 'facebook') {
-      result = await syncFacebookAccount(account, { fullHistory });
+      result = await syncFacebookAccount(account, { fullHistory, boostedAdsMap });
     } else if (account.platform === 'instagram') {
-      result = await syncInstagramAccount(account, { fullHistory });
+      result = await syncInstagramAccount(account, { fullHistory, boostedAdsMap });
     } else if (account.platform === 'youtube') {
       result = await syncYouTubeAccount(account, { fullHistory });
     } else {
@@ -1540,9 +2162,41 @@ async function syncCompanySocialMedia(companyId, { accountId = null, platform = 
     };
   }
 
+  // Pre-fetch Meta Marketing API boosted post insights once for all Meta accounts of this company
+  let companyBoostedAdsMap = null;
+  const hasMetaAccount = accounts.some(a => a.platform === 'facebook' || a.platform === 'instagram');
+  if (hasMetaAccount) {
+    try {
+      const { tokens, explicitAdAccountIds, companyAccounts } = await gatherCompanyMetaTokens(companyId);
+      const targetPageIds = companyAccounts
+        .filter(a => a.platform === 'facebook' && a.external_account_id)
+        .map(a => String(a.external_account_id));
+      const targetIgUserIds = companyAccounts
+        .filter(a => a.platform === 'instagram' && a.external_account_id)
+        .map(a => String(a.external_account_id));
+      for (const acc of companyAccounts) {
+        if (acc.platform === 'facebook' && acc.metadata?.linked_instagram?.id) {
+          targetIgUserIds.push(String(acc.metadata.linked_instagram.id));
+        }
+      }
+      companyBoostedAdsMap = await fetchMetaBoostedAdsMap({
+        tokens,
+        targetPageIds,
+        targetIgUserIds,
+        explicitAdAccountIds,
+        fullHistory
+      });
+    } catch (boostErr) {
+      console.warn('[SocialSync] Non-fatal boosted ads lookup error:', boostErr.message);
+    }
+  }
+
   const results = [];
   for (const account of accounts) {
-    const res = await syncSingleSocialAccount(account, triggerType, { fullHistory });
+    const res = await syncSingleSocialAccount(account, triggerType, {
+      fullHistory,
+      boostedAdsMap: companyBoostedAdsMap
+    });
     results.push(res);
   }
 
@@ -1609,6 +2263,9 @@ module.exports = {
   SocialApiError,
   formatMonthKey,
   formatMonthLabel,
+  parseMetaAdInsight,
+  reconcileOrganicAndPaid,
+  extractInlineIgInsights,
   testAccountConnection,
   syncSingleSocialAccount,
   syncCompanySocialMedia,

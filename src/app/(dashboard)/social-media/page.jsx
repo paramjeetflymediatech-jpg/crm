@@ -1331,9 +1331,21 @@ export default function SocialMediaPage() {
                               </span>
                             </td>
                             <td className="px-4 py-3 whitespace-nowrap capitalize text-slate-600">
-                              <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium">
-                                {post.media_type}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium">
+                                  {post.media_type}
+                                </span>
+                                {post.is_boosted && (
+                                  <span
+                                    title={post.boost_breakdown
+                                      ? `Meta Boosted${post.is_dark_post ? ' (Ad Only)' : ''} • Likes: ${formatNumber(post.boost_breakdown.organic_likes)} organic + ${formatNumber(post.boost_breakdown.paid_likes)} boosted • Views: ${formatNumber(post.boost_breakdown.organic_views)} organic + ${formatNumber(post.boost_breakdown.paid_views)} boosted • Comments: ${formatNumber(post.boost_breakdown.organic_comments)} + ${formatNumber(post.boost_breakdown.paid_comments)} • Shares: ${formatNumber(post.boost_breakdown.organic_shares)} + ${formatNumber(post.boost_breakdown.paid_shares)}`
+                                      : 'Meta Boosted'}
+                                    className="rounded bg-amber-50 border border-amber-200 text-amber-700 px-1.5 py-0.5 text-[10px] font-semibold normal-case"
+                                  >
+                                    {post.is_dark_post ? 'Ad Post' : 'Boosted'}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-4 py-3 max-w-xs">
                               <div className="font-medium text-slate-800 truncate">{post.title || 'Published Post'}</div>
@@ -1348,8 +1360,16 @@ export default function SocialMediaPage() {
                                 </a>
                               )}
                             </td>
-                            <td className="px-4 py-3 text-right font-mono text-slate-800">{formatNumber(post.likes_count)}</td>
-                            <td className="px-4 py-3 text-right font-mono text-slate-800">
+                            <td
+                              className="px-4 py-3 text-right font-mono text-slate-800"
+                              title={post.boost_breakdown ? `Organic: ${formatNumber(post.boost_breakdown.organic_likes)} | Boosted: ${formatNumber(post.boost_breakdown.paid_likes)}` : undefined}
+                            >
+                              {formatNumber(post.likes_count)}
+                            </td>
+                            <td
+                              className="px-4 py-3 text-right font-mono text-slate-800"
+                              title={post.boost_breakdown ? `Organic: ${formatNumber(post.boost_breakdown.organic_views)} | Boosted: ${formatNumber(post.boost_breakdown.paid_views)}` : undefined}
+                            >
                               {post.is_banner && !post.views_count ? (
                                 <span className="rounded bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.5 text-[10px] font-sans">
                                   Banner
@@ -1358,8 +1378,18 @@ export default function SocialMediaPage() {
                                 formatNumber(post.views_count)
                               )}
                             </td>
-                            <td className="px-4 py-3 text-right font-mono text-slate-600">{formatNumber(post.comments_count)}</td>
-                            <td className="px-4 py-3 text-right font-mono text-slate-600">{formatNumber(post.shares_count)}</td>
+                            <td
+                              className="px-4 py-3 text-right font-mono text-slate-600"
+                              title={post.boost_breakdown ? `Organic: ${formatNumber(post.boost_breakdown.organic_comments)} | Boosted: ${formatNumber(post.boost_breakdown.paid_comments)}` : undefined}
+                            >
+                              {formatNumber(post.comments_count)}
+                            </td>
+                            <td
+                              className="px-4 py-3 text-right font-mono text-slate-600"
+                              title={post.boost_breakdown ? `Organic: ${formatNumber(post.boost_breakdown.organic_shares)} | Boosted: ${formatNumber(post.boost_breakdown.paid_shares)}` : undefined}
+                            >
+                              {formatNumber(post.shares_count)}
+                            </td>
                           </tr>
                         );
                       })

@@ -115,9 +115,12 @@ async function postHandler(request) {
       total_views: profile.total_views || 0,
       posts_count: profile.posts_count || 0,
       last_error_message: null,
-      metadata: profile.linked_instagram
-        ? { linked_instagram: profile.linked_instagram }
-        : (profile.uploads_playlist_id ? { uploads_playlist_id: profile.uploads_playlist_id } : null)
+      metadata: {
+        ...(existing?.metadata || {}),
+        ...(profile.linked_instagram ? { linked_instagram: profile.linked_instagram } : {}),
+        ...(profile.uploads_playlist_id ? { uploads_playlist_id: profile.uploads_playlist_id } : {}),
+        ...(profile.user_access_token ? { user_access_token: profile.user_access_token } : {})
+      }
     };
 
     let account;
@@ -249,7 +252,13 @@ async function putHandler(request) {
           status: 'connected',
           is_active: body.is_active !== undefined ? Boolean(body.is_active) : true,
           followers_count: profile.followers_count || account.followers_count,
-          last_error_message: null
+          last_error_message: null,
+          metadata: {
+            ...(account.metadata || {}),
+            ...(profile.linked_instagram ? { linked_instagram: profile.linked_instagram } : {}),
+            ...(profile.uploads_playlist_id ? { uploads_playlist_id: profile.uploads_playlist_id } : {}),
+            ...(profile.user_access_token ? { user_access_token: profile.user_access_token } : {})
+          }
         });
 
         if (body.syncNow !== false) {

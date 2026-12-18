@@ -56,26 +56,51 @@ async function getHandler(request) {
     });
 
     return NextResponse.json({
-      posts: rows.map(p => ({
-        id: p.id,
-        company_id: p.company_id,
-        company_name: p.Company?.company_name || null,
-        platform: p.platform,
-        external_post_id: p.external_post_id,
-        post_url: p.post_url,
-        title: p.title,
-        caption: p.caption,
-        media_type: p.media_type,
-        thumbnail_url: p.thumbnail_url,
-        published_at: p.published_at,
-        report_month: p.report_month,
-        likes_count: Number(p.likes_count || 0),
-        views_count: Number(p.views_count || 0),
-        comments_count: Number(p.comments_count || 0),
-        shares_count: Number(p.shares_count || 0),
-        is_banner: Boolean(p.is_banner),
-        last_synced_at: p.last_synced_at
-      })),
+      posts: rows.map(p => {
+        const rm = p.raw_metrics && typeof p.raw_metrics === 'object' ? p.raw_metrics : {};
+        const paidLikes = Number(rm.paidLikes || 0);
+        const paidViews = Number(rm.paidViews || 0);
+        const paidComments = Number(rm.paidComments || 0);
+        const paidShares = Number(rm.paidShares || 0);
+        const isBoosted = Boolean(
+          rm.isBoosted || paidLikes > 0 || paidViews > 0 || paidComments > 0 || paidShares > 0 || Number(rm.adSpend || 0) > 0
+        );
+
+        return {
+          id: p.id,
+          company_id: p.company_id,
+          company_name: p.Company?.company_name || null,
+          platform: p.platform,
+          external_post_id: p.external_post_id,
+          post_url: p.post_url,
+          title: p.title,
+          caption: p.caption,
+          media_type: p.media_type,
+          thumbnail_url: p.thumbnail_url,
+          published_at: p.published_at,
+          report_month: p.report_month,
+          likes_count: Number(p.likes_count || 0),
+          views_count: Number(p.views_count || 0),
+          comments_count: Number(p.comments_count || 0),
+          shares_count: Number(p.shares_count || 0),
+          is_banner: Boolean(p.is_banner),
+          is_boosted: isBoosted,
+          is_dark_post: Boolean(rm.isDarkPost),
+          ad_spend: Number(rm.adSpend || 0),
+          boost_breakdown: isBoosted ? {
+            organic_likes: Number(rm.organicLikes ?? Math.max(0, Number(p.likes_count || 0) - paidLikes)),
+            paid_likes: paidLikes,
+            organic_views: Number(rm.organicViews ?? Math.max(0, Number(p.views_count || 0) - paidViews)),
+            paid_views: paidViews,
+            organic_comments: Number(rm.organicComments ?? Math.max(0, Number(p.comments_count || 0) - paidComments)),
+            paid_comments: paidComments,
+            organic_shares: Number(rm.organicShares ?? Math.max(0, Number(p.shares_count || 0) - paidShares)),
+            paid_shares: paidShares,
+            paid_impressions: Number(rm.paidImpressions || 0)
+          } : null,
+          last_synced_at: p.last_synced_at
+        };
+      }),
       total: count,
       page,
       pageSize,
