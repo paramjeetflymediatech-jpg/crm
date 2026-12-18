@@ -302,6 +302,7 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
     {
       edge: 'videos',
       fieldOptions: [
+        'id,views,title,description,created_time,permalink_url,picture,shares,reactions.summary(true).limit(0),likes.summary(true).limit(0),comments.summary(true).limit(0)',
         'id,views,title,description,created_time,permalink_url,picture,reactions.summary(true).limit(0),likes.summary(true).limit(0),comments.summary(true).limit(0)',
         'id,views,title,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)'
       ]
@@ -309,6 +310,7 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
     {
       edge: 'video_reels',
       fieldOptions: [
+        'id,views,description,created_time,permalink_url,picture,shares,reactions.summary(true).limit(0),likes.summary(true).limit(0),comments.summary(true).limit(0)',
         'id,views,description,created_time,permalink_url,picture,reactions.summary(true).limit(0),likes.summary(true).limit(0),comments.summary(true).limit(0)',
         'id,views,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)'
       ]
@@ -334,8 +336,11 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
             const viewsVal = Number(v.views || 0);
             const prevViews = videoViewsById.get(vidKey) || 0;
             videoViewsById.set(vidKey, Math.max(prevViews, viewsVal));
-            if (!videoById.has(vidKey)) {
-              videoById.set(vidKey, v);
+            const existingVid = videoById.get(vidKey);
+            if (!existingVid) {
+              videoById.set(vidKey, edge === 'video_reels' ? { ...v, _isReel: true } : v);
+            } else if (edge === 'video_reels') {
+              videoById.set(vidKey, { ...existingVid, ...v, _isReel: true });
             }
             if (!seenVideoIds.has(vidKey)) {
               seenVideoIds.add(vidKey);
@@ -355,25 +360,48 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
 
 async function fetchFacebookVideoPostEngagement(pageId, vid, accessToken) {
   const candidatePostId = vid.post_id ? String(vid.post_id) : `${pageId}_${vid.id}`;
-  const fields = 'id,message,permalink_url,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0)';
-  try {
-    const url = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(candidatePostId)}?fields=${encodeURIComponent(fields)}&access_token=${encodeURIComponent(accessToken)}`;
-    const { ok, data } = await fetchJsonWithTimeout(url, {}, 7000);
-    if (ok && data && !data.error) {
-      return {
-        postId: String(data.id || candidatePostId),
-        reactions: Number(data.reactions?.summary?.total_count || 0),
-        likes: Number(data.likes?.summary?.total_count || 0),
-        comments: Number(data.comments?.summary?.total_count || 0),
-        shares: Number(data.shares?.count || 0),
-        message: data.message || null,
-        permalinkUrl: data.permalink_url || null
-      };
+  const postFields = 'id,message,permalink_url,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0)';
+  const videoFields = 'id,title,description,permalink_url,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0)';
+
+  const out = {
+    postId: null,
+    reactions: 0,
+    likes: 0,
+    comments: 0,
+    shares: 0,
+    message: null,
+    permalinkUrl: null
+  };
+  let foundAny = false;
+
+  const queries = [
+    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(candidatePostId)}?fields=${encodeURIComponent(postFields)}&access_token=${encodeURIComponent(accessToken)}`, isPost: true },
+    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(String(vid.id))}?fields=${encodeURIComponent(videoFields)}&access_token=${encodeURIComponent(accessToken)}`, isPost: false }
+  ];
+
+  const results = await Promise.all(queries.map(async (q) => {
+    try {
+      const { ok, data } = await fetchJsonWithTimeout(q.url, {}, 7000);
+      return (ok && data && !data.error) ? { isPost: q.isPost, data } : null;
+    } catch {
+      return null;
     }
-  } catch {
-    // Fallback cleanly if /{pageId}_{videoId} post node is unavailable
+  }));
+
+  for (const res of results) {
+    if (!res) continue;
+    foundAny = true;
+    const d = res.data;
+    if (res.isPost && d.id) out.postId = String(d.id);
+    out.reactions = Math.max(out.reactions, Number(d.reactions?.summary?.total_count || 0));
+    out.likes = Math.max(out.likes, Number(d.likes?.summary?.total_count || 0));
+    out.comments = Math.max(out.comments, Number(d.comments?.summary?.total_count || 0));
+    out.shares = Math.max(out.shares, Number(d.shares?.count || 0));
+    out.message = out.message || d.message || d.description || d.title || null;
+    out.permalinkUrl = out.permalinkUrl || d.permalink_url || null;
   }
-  return null;
+
+  return foundAny ? out : null;
 }
 
 async function fetchFacebookPageLevelViews(pageId, accessToken) {
@@ -837,9 +865,10 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
   const seenTargetVideoIds = new Set();
   const seenFbStoryIds = new Set();
 
-  // Pre-collect video posts that need per-post /video insights and resolve them in parallel batches
+  // Pre-collect video posts that need per-post /video insights or Reel shares/reactions lookup
   const fbViewsCache = new Map();
   const fbNeedLookup = [];
+  const fbNeedVideoNodeFallback = [];
   for (const post of posts) {
     const attachment = post.attachments?.data?.[0] || {};
     const mediaTypeRaw = (attachment.media_type || attachment.type || 'post').toLowerCase();
@@ -847,6 +876,30 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
     const isVideo = mediaTypeRaw.includes('video') || mediaTypeRaw.includes('reel') || (targetId && videoViewsById.has(targetId));
     if (!(targetId && videoViewsById.has(targetId)) && isVideo) {
       fbNeedLookup.push({ postId: String(post.id), targetId });
+    }
+    const matchedVid = targetId ? videoById.get(targetId) : null;
+    if (
+      isVideo &&
+      targetId &&
+      fbNeedVideoNodeFallback.length < 50 &&
+      !Number(post.shares?.count || 0) &&
+      !Number(matchedVid?.shares?.count || 0)
+    ) {
+      fbNeedVideoNodeFallback.push({ postId: String(post.id), targetId });
+    }
+  }
+
+  const fbVideoNodeCache = new Map();
+  for (let i = 0; i < fbNeedVideoNodeFallback.length; i += 8) {
+    const chunk = fbNeedVideoNodeFallback.slice(i, i + 8);
+    const enriched = await Promise.all(
+      chunk.map(async (entry) => ({
+        postId: entry.postId,
+        res: await fetchFacebookVideoPostEngagement(pageId, { id: entry.targetId }, token)
+      }))
+    );
+    for (const { postId, res } of enriched) {
+      if (res) fbVideoNodeCache.set(postId, res);
     }
   }
 
@@ -905,16 +958,25 @@ async function syncFacebookAccount(account, { fullHistory = false, boostedAdsMap
     }
 
     const matchedVideo = targetId ? videoById.get(targetId) : null;
+    const fallbackVideoNode = fbVideoNodeCache.get(String(post.id)) || null;
     const postReactions = Number(post.reactions?.summary?.total_count || 0);
     const postLikes = Number(post.likes?.summary?.total_count || 0);
     const videoReactions = Number(matchedVideo?.reactions?.summary?.total_count || 0);
     const videoLikes = Number(matchedVideo?.likes?.summary?.total_count || 0);
-    const organicLikes = Math.max(postReactions, postLikes, videoReactions, videoLikes);
+    const organicLikes = Math.max(
+      postReactions,
+      postLikes,
+      videoReactions,
+      videoLikes,
+      Number(fallbackVideoNode?.reactions || 0),
+      Number(fallbackVideoNode?.likes || 0)
+    );
 
     const postComments = Number(post.comments?.summary?.total_count || 0);
     const videoComments = Number(matchedVideo?.comments?.summary?.total_count || 0);
-    const organicComments = Math.max(postComments, videoComments);
-    const organicShares = Number(post.shares?.count || 0);
+    const organicComments = Math.max(postComments, videoComments, Number(fallbackVideoNode?.comments || 0));
+    const videoShares = Number(matchedVideo?.shares?.count || 0);
+    const organicShares = Math.max(Number(post.shares?.count || 0), videoShares, Number(fallbackVideoNode?.shares || 0));
 
     // On published Page posts, Graph API counts already include boost interactions on the shared story;
     // take Math.max with Ads API insights to avoid double-counting while catching any higher paid counts.
