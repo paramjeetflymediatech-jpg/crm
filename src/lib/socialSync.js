@@ -269,20 +269,39 @@ async function fetchFacebookPostViews(postId, accessToken, targetVideoId = null)
 
 async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
   const videoViewsById = new Map();
+  const videoById = new Map();
   const videoObjects = [];
   const seenVideoIds = new Set();
 
   const edges = [
-    { edge: 'videos', fields: 'id,views,title,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)' },
-    { edge: 'video_reels', fields: 'id,views,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)' }
+    {
+      edge: 'videos',
+      fieldOptions: [
+        'id,views,title,description,created_time,permalink_url,picture,reactions.summary(true).limit(0),likes.summary(true).limit(0),comments.summary(true).limit(0)',
+        'id,views,title,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)'
+      ]
+    },
+    {
+      edge: 'video_reels',
+      fieldOptions: [
+        'id,views,description,created_time,permalink_url,picture,reactions.summary(true).limit(0),likes.summary(true).limit(0),comments.summary(true).limit(0)',
+        'id,views,description,created_time,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)'
+      ]
+    }
   ];
 
-  for (const { edge, fields } of edges) {
+  for (const { edge, fieldOptions } of edges) {
     try {
-      let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/${edge}?fields=${encodeURIComponent(fields)}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
+      let optIdx = 0;
+      let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/${edge}?fields=${encodeURIComponent(fieldOptions[optIdx])}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
       let pages = 0;
       while (nextUrl && pages < maxPages) {
-        const { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 10000);
+        let { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 10000);
+        while ((!ok || data?.error) && optIdx < fieldOptions.length - 1 && pages === 0) {
+          optIdx++;
+          const fallbackUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/${edge}?fields=${encodeURIComponent(fieldOptions[optIdx])}&limit=50&access_token=${encodeURIComponent(accessToken)}`;
+          ({ ok, data } = await fetchJsonWithTimeout(fallbackUrl, {}, 10000));
+        }
         if (!ok || data?.error || !Array.isArray(data?.data)) break;
         for (const v of data.data) {
           if (v.id) {
@@ -290,6 +309,9 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
             const viewsVal = Number(v.views || 0);
             const prevViews = videoViewsById.get(vidKey) || 0;
             videoViewsById.set(vidKey, Math.max(prevViews, viewsVal));
+            if (!videoById.has(vidKey)) {
+              videoById.set(vidKey, v);
+            }
             if (!seenVideoIds.has(vidKey)) {
               seenVideoIds.add(vidKey);
               videoObjects.push(edge === 'video_reels' ? { ...v, _isReel: true } : v);
@@ -303,7 +325,7 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
       // Optional endpoint; fallback cleanly
     }
   }
-  return { videoViewsById, videoObjects };
+  return { videoViewsById, videoById, videoObjects };
 }
 
 async function fetchFacebookPageLevelViews(pageId, accessToken) {
@@ -332,7 +354,8 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
 
   const maxPages = (!account.last_synced_at || fullHistory) ? 100 : 6;
   let posts = [];
-  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/posts?fields=${encodeURIComponent('id,message,created_time,permalink_url,full_picture,shares,comments.summary(true).limit(0),likes.summary(true).limit(0),attachments{media_type,type,url,target{id}}')}&limit=50&access_token=${encodeURIComponent(token)}`;
+  const postFields = 'id,message,created_time,permalink_url,full_picture,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0),attachments{media_type,type,url,target{id}}';
+  let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(pageId)}/posts?fields=${encodeURIComponent(postFields)}&limit=50&access_token=${encodeURIComponent(token)}`;
   let pagesFetched = 0;
 
   while (nextUrl && pagesFetched < maxPages) {
@@ -348,7 +371,7 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
   }
 
   // Fetch bulk video views from /{pageId}/videos & /{pageId}/video_reels (covers videos & reels fast)
-  const { videoViewsById, videoObjects } = await fetchFacebookPageVideosMap(pageId, token, (!account.last_synced_at || fullHistory) ? 20 : 10);
+  const { videoViewsById, videoById, videoObjects } = await fetchFacebookPageVideosMap(pageId, token, (!account.last_synced_at || fullHistory) ? 20 : 10);
 
   const now = new Date();
   let totalPostViews = 0;
@@ -415,9 +438,20 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
       }
     }
 
-    const likesCount = Number(post.likes?.summary?.total_count || 0);
-    const commentsCount = Number(post.comments?.summary?.total_count || 0);
+    const matchedVideo = targetId ? videoById.get(targetId) : null;
+    const postReactions = Number(post.reactions?.summary?.total_count || 0);
+    const postLikes = Number(post.likes?.summary?.total_count || 0);
+    const videoReactions = Number(matchedVideo?.reactions?.summary?.total_count || 0);
+    const videoLikes = Number(matchedVideo?.likes?.summary?.total_count || 0);
+    const likesCount = Math.max(postReactions, postLikes, videoReactions, videoLikes);
+
+    const postComments = Number(post.comments?.summary?.total_count || 0);
+    const videoComments = Number(matchedVideo?.comments?.summary?.total_count || 0);
+    const commentsCount = Math.max(postComments, videoComments);
     const sharesCount = Number(post.shares?.count || 0);
+
+    const resolvedText = post.message || matchedVideo?.title || matchedVideo?.description || '';
+    const resolvedThumb = post.full_picture || matchedVideo?.picture || null;
 
     totalPostViews += viewsCount;
     totalPostLikes += likesCount;
@@ -427,11 +461,11 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
       social_account_id: account.id,
       platform: 'facebook',
       external_post_id: String(post.id),
-      post_url: post.permalink_url || `https://www.facebook.com/${post.id}`,
-      title: post.message ? post.message.slice(0, 140) : 'Facebook Post',
-      caption: post.message || null,
-      media_type: isVideo ? (mediaTypeRaw.includes('reel') ? 'reel' : 'video') : (mediaTypeRaw === 'photo' ? 'banner' : mediaTypeRaw),
-      thumbnail_url: post.full_picture || null,
+      post_url: post.permalink_url || matchedVideo?.permalink_url || `https://www.facebook.com/${post.id}`,
+      title: resolvedText ? resolvedText.slice(0, 140) : 'Facebook Post',
+      caption: resolvedText || null,
+      media_type: isVideo ? (mediaTypeRaw.includes('reel') || matchedVideo?._isReel ? 'reel' : 'video') : (mediaTypeRaw === 'photo' ? 'banner' : mediaTypeRaw),
+      thumbnail_url: resolvedThumb,
       published_at: publishedAt,
       report_month: reportMonth,
       likes_count: likesCount,
@@ -439,7 +473,7 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
       comments_count: commentsCount,
       shares_count: sharesCount,
       is_banner: isBanner,
-      raw_metrics: { likesCount, commentsCount, sharesCount, viewsCount, mediaTypeRaw, targetId },
+      raw_metrics: { likesCount, postReactions, postLikes, videoReactions, videoLikes, commentsCount, sharesCount, viewsCount, mediaTypeRaw, targetId },
       last_synced_at: now
     });
     syncedCount++;
@@ -453,7 +487,10 @@ async function syncFacebookAccount(account, { fullHistory = false } = {}) {
     if (!reportMonth) continue;
 
     const viewsCount = Number(vid.views || 0);
-    const likesCount = Number(vid.likes?.summary?.total_count || 0);
+    const likesCount = Math.max(
+      Number(vid.reactions?.summary?.total_count || 0),
+      Number(vid.likes?.summary?.total_count || 0)
+    );
     const commentsCount = Number(vid.comments?.summary?.total_count || 0);
     totalPostViews += viewsCount;
     totalPostLikes += likesCount;
