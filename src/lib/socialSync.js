@@ -594,7 +594,7 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
 
   const adAccounts = Array.from(adAccountTokenMap.values()).slice(0, 15);
   const maxPagesPerAdAcc = fullHistory ? 8 : 3;
-  const fields = 'id,name,status,effective_status,created_time,creative{effective_object_story_id,effective_instagram_media_id,effective_instagram_story_id,instagram_permalink_url,object_story_spec,thumbnail_url,image_url,body,title},insights.date_preset(maximum){impressions,reach,spend,actions,video_play_actions}';
+  const creativeFields = 'id,name,status,effective_status,created_time,creative{effective_object_story_id,effective_instagram_media_id,effective_instagram_story_id,instagram_permalink_url,object_story_spec,thumbnail_url,image_url,body,title}';
 
   const seenAdIds = new Set();
   let adsMatched = 0;
@@ -603,22 +603,80 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
   for (let idx = 0; idx < adAccounts.length; idx += 3) {
     const chunk = adAccounts.slice(idx, idx + 3);
     await Promise.all(chunk.map(async (adAcc) => {
+      // 1. Fetch ad insights segmented by publisher_platform (facebook vs instagram) so cross-placement ads never bleed across platforms
+      const platformInsightsByAd = new Map();
+      let hasPlatformBreakdown = false;
+      try {
+        let insUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(adAcc.id)}/insights?level=ad&fields=${encodeURIComponent('ad_id,impressions,reach,spend,actions,video_play_actions')}&breakdowns=publisher_platform&date_preset=maximum&limit=500&access_token=${encodeURIComponent(adAcc.token)}`;
+        let insPages = 0;
+        while (insUrl && insPages < maxPagesPerAdAcc) {
+          const { ok, data } = await fetchJsonWithTimeout(insUrl, {}, 20000);
+          if (!ok || data?.error || !Array.isArray(data?.data)) break;
+          hasPlatformBreakdown = true;
+          for (const row of data.data) {
+            const adId = row?.ad_id ? String(row.ad_id) : null;
+            if (!adId) continue;
+            const plat = String(row.publisher_platform || 'all').toLowerCase();
+            const parsedRow = parseMetaAdInsight(row);
+            let entry = platformInsightsByAd.get(adId);
+            if (!entry) {
+              entry = { byPlatform: {} };
+              platformInsightsByAd.set(adId, entry);
+            }
+            const existingPlat = entry.byPlatform[plat];
+            if (!existingPlat) {
+              entry.byPlatform[plat] = parsedRow;
+            } else {
+              existingPlat.paidLikes += parsedRow.paidLikes;
+              existingPlat.paidComments += parsedRow.paidComments;
+              existingPlat.paidShares += parsedRow.paidShares;
+              existingPlat.paidSaves += parsedRow.paidSaves;
+              existingPlat.paidViews += parsedRow.paidViews;
+              existingPlat.paidImpressions += parsedRow.paidImpressions;
+              existingPlat.paidReach += parsedRow.paidReach;
+              existingPlat.adSpend = Number((existingPlat.adSpend + parsedRow.adSpend).toFixed(2));
+            }
+          }
+          insUrl = data.paging?.next || null;
+          insPages++;
+        }
+      } catch {
+        // Fallback below to nested ad insights if breakdown call fails
+      }
+
+      // 2. Fetch ad creatives (include nested insights only if breakdown call yielded nothing)
+      const fields = hasPlatformBreakdown
+        ? creativeFields
+        : `${creativeFields},insights.date_preset(maximum){impressions,reach,spend,actions,video_play_actions}`;
       let nextUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(adAcc.id)}/ads?fields=${encodeURIComponent(fields)}&limit=100&access_token=${encodeURIComponent(adAcc.token)}`;
       let pageNum = 0;
 
+      const hasAnyDelivery = (m) => Boolean(m && (m.paidImpressions > 0 || m.adSpend > 0 || m.paidLikes > 0 || m.paidComments > 0 || m.paidShares > 0));
+
       while (nextUrl && pageNum < maxPagesPerAdAcc) {
         try {
-          const { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 12000);
+          const { ok, data } = await fetchJsonWithTimeout(nextUrl, {}, 20000);
           if (!ok || data?.error || !Array.isArray(data?.data)) break;
 
           for (const ad of data.data) {
             const adId = String(ad.id || '');
             if (!adId || seenAdIds.has(adId)) continue;
 
-            const insight = Array.isArray(ad.insights?.data) ? ad.insights.data[0] : null;
-            const parsed = parseMetaAdInsight(insight);
-            const hasDelivery = parsed.paidImpressions > 0 || parsed.adSpend > 0 || parsed.paidLikes > 0 || parsed.paidComments > 0 || parsed.paidShares > 0;
-            if (!hasDelivery) continue;
+            let fbMetrics = null;
+            let igMetrics = null;
+            if (hasPlatformBreakdown) {
+              const entry = platformInsightsByAd.get(adId);
+              if (!entry) continue;
+              fbMetrics = entry.byPlatform.facebook || null;
+              igMetrics = entry.byPlatform.instagram || null;
+              if (!hasAnyDelivery(fbMetrics) && !hasAnyDelivery(igMetrics)) continue;
+            } else {
+              const insight = Array.isArray(ad.insights?.data) ? ad.insights.data[0] : null;
+              const parsed = parseMetaAdInsight(insight);
+              if (!hasAnyDelivery(parsed)) continue;
+              fbMetrics = parsed;
+              igMetrics = parsed;
+            }
 
             const creative = ad.creative || {};
             const spec = creative.object_story_spec || {};
@@ -644,6 +702,7 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
             seenAdIds.add(adId);
             adsMatched++;
 
+            const primaryMetrics = igMetrics || fbMetrics;
             const creativeInfo = {
               adId,
               adName: ad.name || null,
@@ -659,17 +718,17 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
               title: creative.title || spec.video_data?.title || spec.link_data?.name || null,
               body: creative.body || spec.video_data?.message || spec.link_data?.message || spec.photo_data?.caption || null,
               thumbnailUrl: creative.thumbnail_url || creative.image_url || spec.video_data?.image_url || spec.link_data?.picture || null,
-              isVideo: Boolean(spec.video_data || creative.effective_instagram_media_id && parsed.paidViews > 0 && parsed.paidViews !== parsed.paidImpressions)
+              isVideo: Boolean(spec.video_data || (creative.effective_instagram_media_id && primaryMetrics && primaryMetrics.paidViews > 0 && primaryMetrics.paidViews !== primaryMetrics.paidImpressions))
             };
 
-            if (fbMatchesTenant) {
-              addBoostMetricsToBucket(byFbStoryId, storyId, adId, parsed, creativeInfo);
+            if (fbMatchesTenant && hasAnyDelivery(fbMetrics)) {
+              addBoostMetricsToBucket(byFbStoryId, storyId, adId, fbMetrics, creativeInfo);
             }
-            if (igMediaId) {
-              addBoostMetricsToBucket(byIgMediaId, igMediaId, adId, parsed, creativeInfo);
+            if (igMediaId && hasAnyDelivery(igMetrics)) {
+              addBoostMetricsToBucket(byIgMediaId, igMediaId, adId, igMetrics, creativeInfo);
             }
-            if (igCodeKey) {
-              addBoostMetricsToBucket(byIgShortcode, igCodeKey, adId, parsed, creativeInfo);
+            if (igCodeKey && hasAnyDelivery(igMetrics)) {
+              addBoostMetricsToBucket(byIgShortcode, igCodeKey, adId, igMetrics, creativeInfo);
             }
           }
 
@@ -1190,7 +1249,7 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
       const { ok, data } = await fetchJsonWithTimeout(combinedUrl, {}, 6000);
       if (ok && Array.isArray(data?.data) && data.data.length > 0) {
         mergeExtracted(extractInlineIgInsights({ insights: data }));
-        if ((acc.views !== null || !isVideoOrReel) && acc.shares !== null && acc.likes !== null && acc.comments !== null) {
+        if ((acc.totalViews !== null || acc.views !== null || !isVideoOrReel) && acc.shares !== null && acc.totalLikes !== null && acc.totalComments !== null) {
           return acc;
         }
         break;
@@ -1203,15 +1262,16 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
     }
   }
 
-  // Try standalone total_likes / total_comments if combined lookup skipped them
-  if (acc.likes === null) {
-    for (const m of ['total_likes', 'likes']) {
+  // Try standalone total_likes / total_comments whenever total_* wasn't returned inline
+  if (acc.totalLikes === null) {
+    const likeMetrics = acc.organicLikes === null ? ['total_likes', 'likes'] : ['total_likes'];
+    for (const m of likeMetrics) {
       try {
         const lUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${m}&access_token=${encodeURIComponent(accessToken)}`;
-        const { ok, data } = await fetchJsonWithTimeout(lUrl, {}, 5000);
+        const { ok, data } = await fetchJsonWithTimeout(lUrl, {}, 6000);
         if (ok && Array.isArray(data?.data) && data.data.length > 0) {
           mergeExtracted(extractInlineIgInsights({ insights: data }));
-          if (acc.likes !== null) break;
+          if (acc.totalLikes !== null || acc.likes !== null) break;
         }
       } catch {
         // ignore unsupported metric
@@ -1219,14 +1279,15 @@ async function fetchInstagramMediaInsights(mediaId, accessToken, isVideoOrReel =
     }
   }
 
-  if (acc.comments === null) {
-    for (const m of ['total_comments', 'comments']) {
+  if (acc.totalComments === null) {
+    const commentMetrics = acc.organicComments === null ? ['total_comments', 'comments'] : ['total_comments'];
+    for (const m of commentMetrics) {
       try {
         const cUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(mediaId)}/insights?metric=${m}&access_token=${encodeURIComponent(accessToken)}`;
-        const { ok, data } = await fetchJsonWithTimeout(cUrl, {}, 5000);
+        const { ok, data } = await fetchJsonWithTimeout(cUrl, {}, 6000);
         if (ok && Array.isArray(data?.data) && data.data.length > 0) {
           mergeExtracted(extractInlineIgInsights({ insights: data }));
-          if (acc.comments !== null) break;
+          if (acc.totalComments !== null || acc.comments !== null) break;
         }
       } catch {
         // ignore unsupported metric
@@ -1373,7 +1434,7 @@ async function syncInstagramAccount(account, { fullHistory = false, boostedAdsMa
     }
     const missingViews = isVideoOrReel && inline.views === null;
     const missingShares = inline.shares === null;
-    const missingEngagementOnRecent = idx < 60 && (inline.totalLikes === null || inline.totalComments === null);
+    const missingEngagementOnRecent = idx < 120 && (inline.totalLikes === null || inline.totalComments === null);
     if (missingViews || missingShares || missingEngagementOnRecent) {
       needLookup.push({ id: String(item.id), isVideoOrReel, inline });
     }
@@ -1463,6 +1524,7 @@ async function syncInstagramAccount(account, { fullHistory = false, boostedAdsMa
     const isBoosted = Boolean(
       boost
       || (apiTotalLikes !== null && apiTotalLikes > organicLikes)
+      || (apiTotalComments !== null && apiTotalComments > organicComments)
       || (apiTotalViews !== null && apiTotalViews > organicViews)
     );
 
