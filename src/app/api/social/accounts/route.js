@@ -156,7 +156,11 @@ async function postHandler(request) {
         is_active: true,
         followers_count: Number(ig.followers_count || 0),
         posts_count: Number(ig.media_count || 0),
-        last_error_message: null
+        last_error_message: null,
+        metadata: {
+          ...(existingIg?.metadata || {}),
+          ...(profile.user_access_token ? { user_access_token: profile.user_access_token } : {})
+        }
       };
       if (existingIg) {
         await existingIg.update(igPayload);

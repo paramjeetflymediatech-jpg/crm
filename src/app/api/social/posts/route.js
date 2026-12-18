@@ -105,6 +105,10 @@ async function getHandler(request) {
       page,
       pageSize,
       totalPages: Math.max(1, Math.ceil(count / pageSize))
+    }, {
+      headers: {
+        'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate'
+      }
     });
   } catch (error) {
     console.error('GET /api/social/posts Error:', error);

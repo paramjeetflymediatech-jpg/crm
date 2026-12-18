@@ -73,8 +73,10 @@ function sanitizeAccount(acc, companyMap = null) {
     has_access_token: Boolean(json.access_token),
     has_api_key: Boolean(json.api_key),
     masked_token: maskSecret(json.access_token || json.api_key),
-    insight_warning: json.metadata?.insight_warning || null,
-    metadata: json.metadata || null,
+    insight_warning: [json.metadata?.insight_warning, json.metadata?.ads_sync_warning].filter(Boolean).join(' • ') || null,
+    ads_sync_warning: json.metadata?.ads_sync_warning || null,
+    has_user_token: Boolean(json.metadata?.user_access_token),
+    metadata: json.metadata ? { ...json.metadata, user_access_token: json.metadata.user_access_token ? 'configured' : undefined } : null,
     created_at: json.created_at || json.createdAt,
     updated_at: json.updated_at || json.updatedAt
   };

@@ -361,7 +361,8 @@ async function fetchFacebookPageVideosMap(pageId, accessToken, maxPages = 10) {
 async function fetchFacebookVideoPostEngagement(pageId, vid, accessToken) {
   const candidatePostId = vid.post_id ? String(vid.post_id) : `${pageId}_${vid.id}`;
   const postFields = 'id,message,permalink_url,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0)';
-  const videoFields = 'id,title,description,permalink_url,shares,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0)';
+  // Video nodes on Meta Graph API do NOT expose `shares` as a node field — keep `shares` on Post & video_insights only
+  const videoFields = 'id,post_id,title,description,permalink_url,comments.summary(true).limit(0),reactions.summary(true).limit(0),likes.summary(true).limit(0)';
 
   const out = {
     postId: null,
@@ -374,31 +375,83 @@ async function fetchFacebookVideoPostEngagement(pageId, vid, accessToken) {
   };
   let foundAny = false;
 
+  const vidStr = String(vid.id);
   const queries = [
-    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(candidatePostId)}?fields=${encodeURIComponent(postFields)}&access_token=${encodeURIComponent(accessToken)}`, isPost: true },
-    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(String(vid.id))}?fields=${encodeURIComponent(videoFields)}&access_token=${encodeURIComponent(accessToken)}`, isPost: false }
+    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(candidatePostId)}?fields=${encodeURIComponent(postFields)}&access_token=${encodeURIComponent(accessToken)}`, kind: 'post' },
+    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(vidStr)}?fields=${encodeURIComponent(videoFields)}&access_token=${encodeURIComponent(accessToken)}`, kind: 'video' },
+    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(vidStr)}/video_insights?metric=total_video_reactions_by_type_total&access_token=${encodeURIComponent(accessToken)}`, kind: 'vi_reactions' },
+    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(vidStr)}/video_insights?metric=total_video_stories_by_action_type&access_token=${encodeURIComponent(accessToken)}`, kind: 'vi_stories' },
+    { url: `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(vidStr)}/video_insights?metric=shares&access_token=${encodeURIComponent(accessToken)}`, kind: 'vi_shares' }
   ];
 
   const results = await Promise.all(queries.map(async (q) => {
     try {
       const { ok, data } = await fetchJsonWithTimeout(q.url, {}, 7000);
-      return (ok && data && !data.error) ? { isPost: q.isPost, data } : null;
+      return (ok && data && !data.error) ? { kind: q.kind, data } : null;
     } catch {
       return null;
     }
   }));
 
+  let discoveredPostId = null;
   for (const res of results) {
     if (!res) continue;
     foundAny = true;
     const d = res.data;
-    if (res.isPost && d.id) out.postId = String(d.id);
-    out.reactions = Math.max(out.reactions, Number(d.reactions?.summary?.total_count || 0));
-    out.likes = Math.max(out.likes, Number(d.likes?.summary?.total_count || 0));
-    out.comments = Math.max(out.comments, Number(d.comments?.summary?.total_count || 0));
-    out.shares = Math.max(out.shares, Number(d.shares?.count || 0));
-    out.message = out.message || d.message || d.description || d.title || null;
-    out.permalinkUrl = out.permalinkUrl || d.permalink_url || null;
+    if (res.kind === 'post') {
+      if (d.id) out.postId = String(d.id);
+      out.reactions = Math.max(out.reactions, Number(d.reactions?.summary?.total_count || 0));
+      out.likes = Math.max(out.likes, Number(d.likes?.summary?.total_count || 0));
+      out.comments = Math.max(out.comments, Number(d.comments?.summary?.total_count || 0));
+      out.shares = Math.max(out.shares, Number(d.shares?.count || 0));
+      out.message = out.message || d.message || null;
+      out.permalinkUrl = out.permalinkUrl || d.permalink_url || null;
+    } else if (res.kind === 'video') {
+      if (d.post_id && String(d.post_id) !== candidatePostId) {
+        discoveredPostId = String(d.post_id);
+      }
+      out.reactions = Math.max(out.reactions, Number(d.reactions?.summary?.total_count || 0));
+      out.likes = Math.max(out.likes, Number(d.likes?.summary?.total_count || 0));
+      out.comments = Math.max(out.comments, Number(d.comments?.summary?.total_count || 0));
+      out.message = out.message || d.description || d.title || null;
+      out.permalinkUrl = out.permalinkUrl || d.permalink_url || null;
+    } else if (res.kind === 'vi_reactions' && Array.isArray(d.data)) {
+      const val = d.data[0]?.values?.[0]?.value;
+      if (val && typeof val === 'object') {
+        const sum = Object.values(val).reduce((acc, n) => acc + Number(n || 0), 0);
+        out.reactions = Math.max(out.reactions, sum);
+      }
+    } else if (res.kind === 'vi_stories' && Array.isArray(d.data)) {
+      const val = d.data[0]?.values?.[0]?.value;
+      if (val && typeof val === 'object') {
+        out.shares = Math.max(out.shares, Number(val.share || 0));
+        out.comments = Math.max(out.comments, Number(val.comment || 0));
+        out.likes = Math.max(out.likes, Number(val.like || 0));
+      }
+    } else if (res.kind === 'vi_shares' && Array.isArray(d.data)) {
+      const val = d.data[0]?.values?.[0]?.value ?? d.data[0]?.total_value?.value;
+      if (typeof val === 'number') {
+        out.shares = Math.max(out.shares, val);
+      }
+    }
+  }
+
+  // If the Video node exposed a different backing post_id, fetch shares/reactions from that Post node too
+  if (discoveredPostId) {
+    try {
+      const pUrl = `https://graph.facebook.com/${FB_GRAPH_VERSION}/${encodeURIComponent(discoveredPostId)}?fields=${encodeURIComponent(postFields)}&access_token=${encodeURIComponent(accessToken)}`;
+      const { ok, data } = await fetchJsonWithTimeout(pUrl, {}, 6000);
+      if (ok && data && !data.error) {
+        foundAny = true;
+        out.postId = String(data.id || discoveredPostId);
+        out.reactions = Math.max(out.reactions, Number(data.reactions?.summary?.total_count || 0));
+        out.likes = Math.max(out.likes, Number(data.likes?.summary?.total_count || 0));
+        out.comments = Math.max(out.comments, Number(data.comments?.summary?.total_count || 0));
+        out.shares = Math.max(out.shares, Number(data.shares?.count || 0));
+      }
+    } catch {
+      // ignore fallback failure
+    }
   }
 
   return foundAny ? out : null;
@@ -623,8 +676,12 @@ async function fetchMetaBoostedAdsMap({ tokens = [], targetPageIds = [], targetI
           }
         }
         if (adAccountTokenMap.size > 0) break;
-      } else if (data?.error?.code === 200 || data?.error?.code === 10) {
-        if (!warning.message) warning.message = data.error.message;
+      } else if (data?.error?.code === 200 || data?.error?.code === 10 || data?.error?.code === 100) {
+        if (!warning.message) {
+          warning.message = data.error.code === 100
+            ? 'Boosted Ad Insights unavailable: connected token is a Page-only token. Update/Reconnect Facebook or Instagram with a User/System Token containing ads_read to include Boosted Post metrics.'
+            : data.error.message;
+        }
       }
     } catch {
       // Try next candidate token (e.g., if previous was a Page Access Token)
