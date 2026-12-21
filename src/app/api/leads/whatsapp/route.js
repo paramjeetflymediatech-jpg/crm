@@ -591,14 +591,12 @@ export async function POST(request) {
       console.error('[WhatsApp FCM] FCM setup error:', fcmErr);
     }
 
-    // 4. Trigger WhatsApp Cloud API auto-reply (free-form text for Meta Cloud API inbound chat, template for widget/3rd-party webhooks)
-    if (leadRecord.phone) {
-      sendLeadWhatsAppAutoReply({
-        company,
-        lead: leadRecord,
-        isInboundWhatsAppChat: isMetaWebhook
-      }).catch(err => console.error('[WhatsApp Auto-Reply] WhatsApp webhook error:', err.message));
-    }
+    // 4. Trigger WhatsApp Cloud API auto-reply & team lead forwarding
+    sendLeadWhatsAppAutoReply({
+      company,
+      lead: leadRecord,
+      isInboundWhatsAppChat: isMetaWebhook
+    }).catch(err => console.error('[WhatsApp Auto-Reply] WhatsApp webhook error:', err.message));
 
     return NextResponse.json({
       success: true,

@@ -5,6 +5,7 @@ const {
   normalizeWhatsAppRecipient,
   postMetaWhatsAppMessage,
   sendMetaTemplateWithParamFallback,
+  sendLeadWhatsAppForward,
   renderMessageTemplate
 } = require('@/lib/whatsappAutoReply');
 
@@ -31,11 +32,53 @@ async function postHandler(request) {
     const templateName = (body.whatsapp_template_name !== undefined ? body.whatsapp_template_name : (company.whatsapp_template_name || '')).trim();
     const languageCode = (body.whatsapp_template_language || company.whatsapp_template_language || 'en_US').trim();
     const welcomeText = (body.whatsapp_welcome_message !== undefined ? body.whatsapp_welcome_message : (company.whatsapp_welcome_message || '')).trim();
-    const mode = body.mode === 'text' ? 'text' : 'template';
+    const forwardNumbers = (body.whatsapp_lead_forward_numbers !== undefined ? body.whatsapp_lead_forward_numbers : (company.whatsapp_lead_forward_numbers || '')).trim();
+    const forwardTemplate = (body.whatsapp_lead_forward_template_name !== undefined ? body.whatsapp_lead_forward_template_name : (company.whatsapp_lead_forward_template_name || '')).trim();
+    const mode = body.mode === 'text' ? 'text' : (body.mode === 'forward' ? 'forward' : 'template');
 
     if (!phoneNumberId || !accessToken) {
       return NextResponse.json({
         error: 'WhatsApp Phone Number ID and Access Token are required to send a test message.'
+      }, { status: 400 });
+    }
+
+    if (mode === 'forward') {
+      const recipientsRaw = (body.test_phone || '').trim() || forwardNumbers;
+      if (!recipientsRaw) {
+        return NextResponse.json({
+          error: 'Enter at least one Team WhatsApp number to test lead forwarding.'
+        }, { status: 400 });
+      }
+      const forwardResult = await sendLeadWhatsAppForward({
+        company: {
+          ...company.toJSON(),
+          whatsapp_lead_forward_enabled: true,
+          whatsapp_phone_number_id: phoneNumberId,
+          whatsapp_access_token: accessToken,
+          whatsapp_default_country_code: defaultCountryCode,
+          whatsapp_template_language: languageCode,
+          whatsapp_lead_forward_numbers: recipientsRaw,
+          whatsapp_lead_forward_template_name: forwardTemplate
+        },
+        lead: {
+          first_name: 'Test',
+          last_name: 'Lead',
+          phone: '+919876543210',
+          email: 'lead@example.com',
+          source: 'Website Form',
+          subject: 'Consultation Inquiry',
+          message: 'This is a live CRM lead forwarding test alert.'
+        },
+        skipDuplicateCheck: true
+      });
+      if (forwardResult.sent) {
+        return NextResponse.json({
+          success: true,
+          message: `Test lead forwarded to ${forwardResult.recipients.map(r => `+${r.to}`).join(', ')}!`
+        });
+      }
+      return NextResponse.json({
+        error: forwardResult.failures?.[0]?.error || forwardResult.reason || forwardResult.error || 'Failed to forward test lead.'
       }, { status: 400 });
     }
 

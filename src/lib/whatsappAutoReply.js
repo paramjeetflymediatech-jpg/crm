@@ -64,26 +64,21 @@ async function postMetaWhatsAppMessage(phoneNumberId, accessToken, body) {
 }
 
 /**
- * Sends a Meta template message, gracefully falling back across 2 -> 1 -> 0 body parameters
+ * Sends a Meta template message, gracefully falling back across decreasing parameter counts
  * if Meta rejects with error #132000 (parameter count mismatch).
  */
-async function sendMetaTemplateWithParamFallback({
+async function sendMetaTemplateWithParams({
   phoneNumberId,
   accessToken,
   to,
   templateName,
   languageCode,
-  leadName,
-  companyName
+  paramCandidates = []
 }) {
-  const paramSets = [
-    [
-      { type: 'text', text: leadName || 'Customer' },
-      { type: 'text', text: companyName || 'Our Team' }
-    ],
-    [{ type: 'text', text: leadName || 'Customer' }],
-    []
-  ];
+  const paramSets = [];
+  for (let len = paramCandidates.length; len >= 0; len--) {
+    paramSets.push(paramCandidates.slice(0, len));
+  }
 
   let lastResult = null;
   for (const params of paramSets) {
@@ -96,7 +91,7 @@ async function sendMetaTemplateWithParamFallback({
         name: templateName,
         language: { code: languageCode || 'en_US' },
         ...(params.length > 0
-          ? { components: [{ type: 'body', parameters: params }] }
+          ? { components: [{ type: 'body', parameters: params.map(v => ({ type: 'text', text: String(v || 'N/A').slice(0, 250) })) }] }
           : {})
       }
     };
@@ -116,8 +111,175 @@ async function sendMetaTemplateWithParamFallback({
   return lastResult;
 }
 
+async function sendMetaTemplateWithParamFallback({
+  phoneNumberId,
+  accessToken,
+  to,
+  templateName,
+  languageCode,
+  leadName,
+  companyName
+}) {
+  return await sendMetaTemplateWithParams({
+    phoneNumberId,
+    accessToken,
+    to,
+    templateName,
+    languageCode,
+    paramCandidates: [leadName || 'Customer', companyName || 'Our Team']
+  });
+}
+
+function parseForwardRecipientNumbers(rawNumbers, defaultCountryCode = '91') {
+  if (!rawNumbers) return [];
+  const tokens = String(rawNumbers)
+    .split(/[\n,;]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const unique = [];
+  for (const tok of tokens) {
+    const normalized = normalizeWhatsAppRecipient(tok, defaultCountryCode);
+    if (normalized && !unique.includes(normalized)) {
+      unique.push(normalized);
+    }
+  }
+  return unique;
+}
+
+function buildLeadForwardSummaryText({ lead, companyName }) {
+  const leadName = `${lead.first_name || ''} ${lead.last_name || ''}`.trim() || 'New Lead';
+  const lines = [
+    `*New Lead Received - ${companyName || 'CRM'}*`,
+    `Name: ${leadName}`,
+    `Phone: ${lead.phone || 'Not provided'}`,
+    ...(lead.email ? [`Email: ${lead.email}`] : []),
+    `Source: ${lead.source || 'Direct'}`,
+    ...(lead.subject ? [`Subject: ${String(lead.subject).slice(0, 120)}`] : []),
+    ...(lead.message ? [`Message: ${String(lead.message).slice(0, 350)}`] : [])
+  ];
+  return lines.join('\n');
+}
+
+async function sendLeadWhatsAppForward({
+  company,
+  companyId,
+  lead,
+  skipDuplicateCheck = false
+} = {}) {
+  try {
+    if (!lead) {
+      return { sent: false, skipped: true, reason: 'Lead data is required' };
+    }
+
+    let targetCompany = company;
+    if (!targetCompany && (companyId || lead.company_id)) {
+      targetCompany = await Company.findByPk(companyId || lead.company_id);
+    }
+
+    if (!targetCompany || !targetCompany.whatsapp_lead_forward_enabled) {
+      return { sent: false, skipped: true, reason: 'Team WhatsApp lead forwarding disabled' };
+    }
+
+    const phoneNumberId = targetCompany.whatsapp_phone_number_id;
+    const accessToken = targetCompany.whatsapp_access_token;
+    if (!phoneNumberId || !accessToken) {
+      return { sent: false, skipped: true, reason: 'Missing WhatsApp Phone Number ID or Access Token' };
+    }
+
+    const recipients = parseForwardRecipientNumbers(
+      targetCompany.whatsapp_lead_forward_numbers,
+      targetCompany.whatsapp_default_country_code || '91'
+    );
+    if (recipients.length === 0) {
+      return { sent: false, skipped: true, reason: 'No valid forwarding WhatsApp numbers configured' };
+    }
+
+    if (!skipDuplicateCheck && lead.id) {
+      const recentForward = await LeadActivity.findOne({
+        where: {
+          lead_id: lead.id,
+          action: 'WhatsApp Lead Forwarded',
+          created_at: { [Op.gte]: new Date(Date.now() - 12 * 60 * 60 * 1000) }
+        }
+      });
+      if (recentForward) {
+        return { sent: false, skipped: true, reason: 'Lead already forwarded within last 12h' };
+      }
+    }
+
+    const leadName = `${lead.first_name || ''} ${lead.last_name || ''}`.trim() || 'New Lead';
+    const companyName = targetCompany.company_name || 'CRM';
+    const forwardTemplate = (targetCompany.whatsapp_lead_forward_template_name || '').trim();
+    const languageCode = (targetCompany.whatsapp_template_language || 'en_US').trim();
+    const summaryText = buildLeadForwardSummaryText({ lead, companyName });
+    const detailSnippet = [lead.subject, lead.message, lead.email].filter(Boolean).join(' - ') || 'No additional notes';
+
+    const dispatched = [];
+    const failures = [];
+
+    for (const to of recipients) {
+      let apiResult;
+      if (forwardTemplate) {
+        apiResult = await sendMetaTemplateWithParams({
+          phoneNumberId,
+          accessToken,
+          to,
+          templateName: forwardTemplate,
+          languageCode,
+          paramCandidates: [leadName, lead.phone || 'N/A', lead.source || 'Direct', detailSnippet]
+        });
+      } else {
+        apiResult = await postMetaWhatsAppMessage(phoneNumberId, accessToken, {
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to,
+          type: 'text',
+          text: { preview_url: false, body: summaryText }
+        });
+      }
+
+      if (apiResult?.ok && !apiResult?.data?.error) {
+        dispatched.push({ to, messageId: apiResult.data?.messages?.[0]?.id || 'accepted' });
+      } else {
+        failures.push({
+          to,
+          error: apiResult?.data?.error?.message || `HTTP ${apiResult?.status || 'error'}`,
+          code: apiResult?.data?.error?.code
+        });
+      }
+    }
+
+    if (lead.id && dispatched.length > 0) {
+      await LeadActivity.create({
+        lead_id: lead.id,
+        user_id: null,
+        action: 'WhatsApp Lead Forwarded',
+        description: `Lead details forwarded on WhatsApp to ${dispatched.map(d => `+${d.to}`).join(', ')}`
+      }).catch(() => {});
+    } else if (lead.id && failures.length > 0) {
+      await LeadActivity.create({
+        lead_id: lead.id,
+        user_id: null,
+        action: 'WhatsApp Lead Forward Failed',
+        description: `Failed forwarding lead to ${failures.map(f => `+${f.to}`).join(', ')}: ${failures[0].error}`
+      }).catch(() => {});
+    }
+
+    return {
+      sent: dispatched.length > 0,
+      recipients: dispatched,
+      failures,
+      modeUsed: forwardTemplate ? `template:${forwardTemplate}` : 'text'
+    };
+  } catch (err) {
+    console.error('[WhatsApp Forward] Unexpected error:', err);
+    return { sent: false, error: err.message };
+  }
+}
+
 /**
- * Triggers an automated WhatsApp reply via Meta WhatsApp Cloud API when a lead arrives.
+ * Triggers an automated WhatsApp reply to the customer AND forwards lead details
+ * to the company's configured WhatsApp numbers when enabled.
  *
  * - For inbound Meta Cloud API WhatsApp chats (`isInboundWhatsAppChat = true`), sends a free-form
  *   text reply inside the 24-hour customer service window (or falls back to template if configured).
@@ -132,8 +294,8 @@ async function sendLeadWhatsAppAutoReply({
   skipDuplicateCheck = false
 } = {}) {
   try {
-    if (!lead || !lead.phone) {
-      return { sent: false, skipped: true, reason: 'Lead has no phone number' };
+    if (!lead) {
+      return { sent: false, skipped: true, reason: 'Lead data is required' };
     }
 
     let targetCompany = company;
@@ -141,19 +303,35 @@ async function sendLeadWhatsAppAutoReply({
       targetCompany = await Company.findByPk(companyId || lead.company_id);
     }
 
-    if (!targetCompany || !targetCompany.whatsapp_auto_reply_enabled) {
-      return { sent: false, skipped: true, reason: 'WhatsApp auto-reply disabled for company' };
+    if (!targetCompany) {
+      return { sent: false, skipped: true, reason: 'Company not found' };
+    }
+
+    const forwardPromise = targetCompany.whatsapp_lead_forward_enabled
+      ? sendLeadWhatsAppForward({ company: targetCompany, lead, skipDuplicateCheck })
+      : Promise.resolve({ sent: false, skipped: true, reason: 'Team WhatsApp lead forwarding disabled' });
+
+    if (!lead.phone) {
+      const forwardResult = await forwardPromise;
+      return { sent: false, skipped: true, reason: 'Lead has no phone number', forwardResult };
+    }
+
+    if (!targetCompany.whatsapp_auto_reply_enabled) {
+      const forwardResult = await forwardPromise;
+      return { sent: false, skipped: true, reason: 'WhatsApp auto-reply disabled for company', forwardResult };
     }
 
     const phoneNumberId = targetCompany.whatsapp_phone_number_id;
     const accessToken = targetCompany.whatsapp_access_token;
     if (!phoneNumberId || !accessToken) {
-      return { sent: false, skipped: true, reason: 'Missing WhatsApp Phone Number ID or Access Token' };
+      const forwardResult = await forwardPromise;
+      return { sent: false, skipped: true, reason: 'Missing WhatsApp Phone Number ID or Access Token', forwardResult };
     }
 
     const recipient = normalizeWhatsAppRecipient(lead.phone, targetCompany.whatsapp_default_country_code || '91');
     if (!recipient) {
-      return { sent: false, skipped: true, reason: `Invalid phone number format: ${lead.phone}` };
+      const forwardResult = await forwardPromise;
+      return { sent: false, skipped: true, reason: `Invalid phone number format: ${lead.phone}`, forwardResult };
     }
 
     // Prevent spamming the same lead within 12 hours on duplicate webhook/form retries
@@ -166,7 +344,8 @@ async function sendLeadWhatsAppAutoReply({
         }
       });
       if (recentAutoReply) {
-        return { sent: false, skipped: true, reason: 'Auto-reply already sent within last 12h' };
+        const forwardResult = await forwardPromise;
+        return { sent: false, skipped: true, reason: 'Auto-reply already sent within last 12h', forwardResult };
       }
     }
 
@@ -213,8 +392,11 @@ async function sendLeadWhatsAppAutoReply({
           description: 'WhatsApp auto-reply is enabled, but no Approved Template Name is configured in Settings → WhatsApp for non-chat lead sources.'
         }).catch(() => {});
       }
-      return { sent: false, skipped: true, reason: 'No approved WhatsApp template configured' };
+      const forwardResult = await forwardPromise;
+      return { sent: false, skipped: true, reason: 'No approved WhatsApp template configured', forwardResult };
     }
+
+    const forwardResult = await forwardPromise;
 
     if (apiResult?.ok && !apiResult?.data?.error) {
       const waMessageId = apiResult.data?.messages?.[0]?.id || 'accepted';
@@ -226,7 +408,7 @@ async function sendLeadWhatsAppAutoReply({
           description: `Instant WhatsApp auto-reply (${modeUsed}) sent to +${recipient} • Message ID: ${waMessageId}`
         }).catch(() => {});
       }
-      return { sent: true, recipient, modeUsed, messageId: waMessageId };
+      return { sent: true, recipient, modeUsed, messageId: waMessageId, forwardResult };
     }
 
     const errMsg = apiResult?.data?.error?.message || `Meta Graph API returned HTTP ${apiResult?.status || 'error'}`;
@@ -242,7 +424,7 @@ async function sendLeadWhatsAppAutoReply({
       }).catch(() => {});
     }
 
-    return { sent: false, error: errMsg, errorCode: errCode };
+    return { sent: false, error: errMsg, errorCode: errCode, forwardResult };
   } catch (err) {
     console.error('[WhatsApp Auto-Reply] Unexpected error:', err);
     return { sent: false, error: err.message };
@@ -252,7 +434,11 @@ async function sendLeadWhatsAppAutoReply({
 module.exports = {
   normalizeWhatsAppRecipient,
   renderMessageTemplate,
+  parseForwardRecipientNumbers,
+  buildLeadForwardSummaryText,
   postMetaWhatsAppMessage,
+  sendMetaTemplateWithParams,
   sendMetaTemplateWithParamFallback,
+  sendLeadWhatsAppForward,
   sendLeadWhatsAppAutoReply
 };

@@ -74,6 +74,19 @@ const Company = sequelize.define('Company', {
     defaultValue: '91',
     allowNull: false
   },
+  whatsapp_lead_forward_enabled: {
+    type: DataTypes.BOOLEAN,
+    defaultValue: false,
+    allowNull: false
+  },
+  whatsapp_lead_forward_numbers: {
+    type: DataTypes.TEXT,
+    allowNull: true
+  },
+  whatsapp_lead_forward_template_name: {
+    type: DataTypes.STRING,
+    allowNull: true
+  },
   social_sync_interval: {
     type: DataTypes.STRING(16),
     defaultValue: '6h',

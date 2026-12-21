@@ -293,14 +293,12 @@ async function processLead(company, payload) {
     console.error('[Justdial FCM] Push setup error:', fcmErr);
   }
 
-  // Trigger WhatsApp Cloud API auto-reply (non-blocking)
-  if (newLead.phone) {
-    sendLeadWhatsAppAutoReply({
-      company,
-      lead: newLead,
-      isInboundWhatsAppChat: false
-    }).catch(err => console.error('[WhatsApp Auto-Reply] Justdial lead error:', err.message));
-  }
+  // Trigger WhatsApp Cloud API auto-reply & team lead forwarding (non-blocking)
+  sendLeadWhatsAppAutoReply({
+    company,
+    lead: newLead,
+    isInboundWhatsAppChat: false
+  }).catch(err => console.error('[WhatsApp Auto-Reply] Justdial lead error:', err.message));
 
   return newLead;
 }

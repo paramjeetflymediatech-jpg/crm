@@ -128,7 +128,10 @@ export default function SettingsPage() {
     whatsapp_template_name: '',
     whatsapp_template_language: 'en_US',
     whatsapp_welcome_message: 'Hi {{name}}, thank you for contacting {{company}}! Our team has received your enquiry and will connect with you shortly.',
-    whatsapp_default_country_code: '91'
+    whatsapp_default_country_code: '91',
+    whatsapp_lead_forward_enabled: false,
+    whatsapp_lead_forward_numbers: '',
+    whatsapp_lead_forward_template_name: ''
   });
   const [waAutoSaving, setWaAutoSaving] = useState(false);
   const [waAutoSaved, setWaAutoSaved] = useState(false);
@@ -276,7 +279,10 @@ export default function SettingsPage() {
                   whatsapp_template_name: d.company.whatsapp_template_name || '',
                   whatsapp_template_language: d.company.whatsapp_template_language || 'en_US',
                   whatsapp_welcome_message: d.company.whatsapp_welcome_message || 'Hi {{name}}, thank you for contacting {{company}}! Our team has received your enquiry and will connect with you shortly.',
-                  whatsapp_default_country_code: d.company.whatsapp_default_country_code || '91'
+                  whatsapp_default_country_code: d.company.whatsapp_default_country_code || '91',
+                  whatsapp_lead_forward_enabled: Boolean(d.company.whatsapp_lead_forward_enabled),
+                  whatsapp_lead_forward_numbers: d.company.whatsapp_lead_forward_numbers || '',
+                  whatsapp_lead_forward_template_name: d.company.whatsapp_lead_forward_template_name || ''
                 });
                 setVoipSettings({
                   voip_enabled: Boolean(d.company.voip_enabled),
@@ -436,8 +442,12 @@ export default function SettingsPage() {
 
   // Send a test WhatsApp Cloud API message
   const handleWaTestSend = async () => {
-    if (!waTestPhone.trim()) {
+    if (waTestMode !== 'forward' && !waTestPhone.trim()) {
       showError('Phone Required', 'Enter a WhatsApp number (with country code or 10 digits) to test.');
+      return;
+    }
+    if (waTestMode === 'forward' && !waTestPhone.trim() && !waAutoReply.whatsapp_lead_forward_numbers.trim()) {
+      showError('Phone Required', 'Enter Team Forwarding WhatsApp number(s) or a test phone number first.');
       return;
     }
     setWaTesting(true);
@@ -1644,6 +1654,53 @@ export default function SettingsPage() {
                     </label>
                   </div>
 
+                  {/* Enable/Disable Switch: Forward New Leads to Your Team WhatsApp */}
+                  <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/50 p-4">
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">Forward New Leads to Your WhatsApp Number(s)</p>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Instantly forwards Lead Name, Phone, Source &amp; Message to your business/sales WhatsApp numbers whenever any new lead enters the CRM.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-4">
+                      <input
+                        type="checkbox"
+                        checked={waAutoReply.whatsapp_lead_forward_enabled}
+                        onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_lead_forward_enabled: e.target.checked }))}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                    </label>
+                  </div>
+
+                  {waAutoReply.whatsapp_lead_forward_enabled && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-xl border border-emerald-200/80 bg-emerald-50/20 p-4 text-xs">
+                      <div className="space-y-1.5">
+                        <label className="font-semibold text-slate-700">Receive Leads on WhatsApp Number(s) *</label>
+                        <Input
+                          value={waAutoReply.whatsapp_lead_forward_numbers}
+                          onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_lead_forward_numbers: e.target.value }))}
+                          placeholder="e.g. 9888484310, 919876543210"
+                          className="bg-white font-mono text-xs h-9"
+                          required={waAutoReply.whatsapp_lead_forward_enabled}
+                        />
+                        <p className="text-[11px] text-slate-500">Comma-separated mobile/WhatsApp numbers of owners or sales reps.</p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="font-semibold text-slate-700">Lead Alert Template Name (Optional, Recommended for 24/7 Delivery)</label>
+                        <Input
+                          value={waAutoReply.whatsapp_lead_forward_template_name}
+                          onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_lead_forward_template_name: e.target.value }))}
+                          placeholder="Leave blank for formatted text (or e.g. new_lead_alert)"
+                          className="bg-white font-mono text-xs h-9"
+                        />
+                        <p className="text-[11px] text-slate-500">
+                          If set, passes <code>{'{{1}}'}</code> Name, <code>{'{{2}}'}</code> Phone, <code>{'{{3}}'}</code> Source, <code>{'{{4}}'}</code> Details (works 24/7). If blank, sends formatted text (requires your team number to message your API number once every 24h).
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Meta Compliance Info */}
                   <div className="rounded-lg bg-blue-50/80 border border-blue-200 p-3.5 text-xs text-blue-950 space-y-1.5">
                     <p className="font-bold">How Meta WhatsApp Cloud API Rules Work:</p>
@@ -1661,7 +1718,7 @@ export default function SettingsPage() {
                         onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_phone_number_id: e.target.value }))}
                         placeholder="e.g. 109876543210123"
                         className="bg-white font-mono text-xs h-9"
-                        required={waAutoReply.whatsapp_auto_reply_enabled}
+                        required={waAutoReply.whatsapp_auto_reply_enabled || waAutoReply.whatsapp_lead_forward_enabled}
                       />
                       <p className="text-[11px] text-slate-400">Found in Meta App &rarr; WhatsApp &rarr; API Setup.</p>
                     </div>
@@ -1695,7 +1752,7 @@ export default function SettingsPage() {
                         onChange={(e) => setWaAutoReply(prev => ({ ...prev, whatsapp_access_token: e.target.value }))}
                         placeholder="EAA..."
                         className="bg-white font-mono text-xs h-9"
-                        required={waAutoReply.whatsapp_auto_reply_enabled}
+                        required={waAutoReply.whatsapp_auto_reply_enabled || waAutoReply.whatsapp_lead_forward_enabled}
                       />
                       <p className="text-[11px] text-slate-400">Needs <code>whatsapp_business_messaging</code> &amp; <code>whatsapp_business_management</code> permissions.</p>
                     </div>
@@ -1752,7 +1809,8 @@ export default function SettingsPage() {
                         onChange={(e) => setWaTestMode(e.target.value)}
                         className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-700"
                       >
-                        <option value="template">Test Approved Template</option>
+                        <option value="forward">Test Lead Forward to My WhatsApp</option>
+                        <option value="template">Test Customer Approved Template</option>
                         <option value="text">Test Welcome Text (24h Window)</option>
                       </select>
                       <Button

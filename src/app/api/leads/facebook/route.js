@@ -237,14 +237,12 @@ async function processLeadgenEvent(body) {
           console.error('[FCM] Push setup error:', fcmErr);
         }
 
-        // Trigger WhatsApp Cloud API auto-reply (non-blocking)
-        if (newLead.phone) {
-          sendLeadWhatsAppAutoReply({
-            company,
-            lead: newLead,
-            isInboundWhatsAppChat: false
-          }).catch(err => console.error('[WhatsApp Auto-Reply] Facebook lead error:', err.message));
-        }
+        // Trigger WhatsApp Cloud API auto-reply & team lead forwarding (non-blocking)
+        sendLeadWhatsAppAutoReply({
+          company,
+          lead: newLead,
+          isInboundWhatsAppChat: false
+        }).catch(err => console.error('[WhatsApp Auto-Reply] Facebook lead error:', err.message));
 
         results.push({ leadgen_id, status: 'created', lead_id: newLead.id });
       } catch (innerError) {

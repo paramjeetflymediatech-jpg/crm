@@ -170,14 +170,12 @@ async function handler(request) {
       console.error('[FCM] Push setup error:', fcmErr);
     }
 
-    // 6. Trigger WhatsApp Cloud API auto-reply (non-blocking)
-    if (newLead.phone) {
-      sendLeadWhatsAppAutoReply({
-        companyId,
-        lead: newLead,
-        isInboundWhatsAppChat: false
-      }).catch(err => console.error('[WhatsApp Auto-Reply] Form lead error:', err.message));
-    }
+    // 6. Trigger WhatsApp Cloud API auto-reply & team lead forwarding (non-blocking)
+    sendLeadWhatsAppAutoReply({
+      companyId,
+      lead: newLead,
+      isInboundWhatsAppChat: false
+    }).catch(err => console.error('[WhatsApp Auto-Reply] Form lead error:', err.message));
 
     return NextResponse.json({
       success: true,
