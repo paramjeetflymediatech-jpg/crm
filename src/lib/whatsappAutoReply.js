@@ -1,5 +1,6 @@
 const { Op } = require('sequelize');
 const { Company, LeadActivity } = require('../models');
+const { sendLeadTelegramForward } = require('./telegramLeadForward');
 
 const WA_GRAPH_VERSION = process.env.FACEBOOK_GRAPH_API_VERSION || 'v21.0';
 
@@ -294,14 +295,119 @@ async function sendLeadWhatsAppForward({
   }
 }
 
+async function dispatchCustomerWhatsAppReply({
+  targetCompany,
+  lead,
+  isInboundWhatsAppChat = false,
+  skipDuplicateCheck = false
+}) {
+  if (!lead.phone) {
+    return { sent: false, skipped: true, reason: 'Lead has no phone number' };
+  }
+  if (!targetCompany.whatsapp_auto_reply_enabled) {
+    return { sent: false, skipped: true, reason: 'WhatsApp auto-reply disabled for company' };
+  }
+
+  const phoneNumberId = targetCompany.whatsapp_phone_number_id;
+  const accessToken = targetCompany.whatsapp_access_token;
+  if (!phoneNumberId || !accessToken) {
+    return { sent: false, skipped: true, reason: 'Missing WhatsApp Phone Number ID or Access Token' };
+  }
+
+  const recipient = normalizeWhatsAppRecipient(lead.phone, targetCompany.whatsapp_default_country_code || '91');
+  if (!recipient) {
+    return { sent: false, skipped: true, reason: `Invalid phone number format: ${lead.phone}` };
+  }
+
+  if (!skipDuplicateCheck && lead.id) {
+    const recentAutoReply = await LeadActivity.findOne({
+      where: {
+        lead_id: lead.id,
+        action: 'WhatsApp Auto-Reply Sent',
+        created_at: { [Op.gte]: new Date(Date.now() - 12 * 60 * 60 * 1000) }
+      }
+    });
+    if (recentAutoReply) {
+      return { sent: false, skipped: true, reason: 'Auto-reply already sent within last 12h' };
+    }
+  }
+
+  const leadName = `${lead.first_name || ''} ${lead.last_name || ''}`.trim() || 'there';
+  const companyName = targetCompany.company_name || 'Our Team';
+  const templateName = (targetCompany.whatsapp_template_name || '').trim();
+  const languageCode = (targetCompany.whatsapp_template_language || 'en_US').trim();
+  const welcomeText = (targetCompany.whatsapp_welcome_message || '').trim();
+
+  let apiResult;
+  let modeUsed;
+
+  if (isInboundWhatsAppChat) {
+    const textBody = welcomeText
+      ? renderMessageTemplate(welcomeText, { leadName, companyName })
+      : `Hi ${leadName}, thank you for messaging ${companyName}! We have received your enquiry and our team will reply shortly.`;
+
+    modeUsed = 'text';
+    apiResult = await postMetaWhatsAppMessage(phoneNumberId, accessToken, {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: recipient,
+      type: 'text',
+      text: { preview_url: false, body: textBody }
+    });
+  } else if (templateName) {
+    modeUsed = `template:${templateName}`;
+    apiResult = await sendMetaTemplateWithParamFallback({
+      phoneNumberId,
+      accessToken,
+      to: recipient,
+      templateName,
+      languageCode,
+      leadName,
+      companyName
+    });
+  } else {
+    if (lead.id) {
+      await LeadActivity.create({
+        lead_id: lead.id,
+        user_id: null,
+        action: 'WhatsApp Auto-Reply Skipped',
+        description: 'WhatsApp auto-reply is enabled, but no Approved Template Name is configured in Settings → WhatsApp for non-chat lead sources.'
+      }).catch(() => {});
+    }
+    return { sent: false, skipped: true, reason: 'No approved WhatsApp template configured' };
+  }
+
+  if (apiResult?.ok && !apiResult?.data?.error) {
+    const waMessageId = apiResult.data?.messages?.[0]?.id || 'accepted';
+    if (lead.id) {
+      await LeadActivity.create({
+        lead_id: lead.id,
+        user_id: null,
+        action: 'WhatsApp Auto-Reply Sent',
+        description: `Instant WhatsApp auto-reply (${modeUsed}) sent to +${recipient} • Message ID: ${waMessageId}`
+      }).catch(() => {});
+    }
+    return { sent: true, recipient, modeUsed, messageId: waMessageId };
+  }
+
+  const errMsg = apiResult?.data?.error?.message || `Meta Graph API returned HTTP ${apiResult?.status || 'error'}`;
+  const errCode = apiResult?.data?.error?.code;
+  console.warn(`[WhatsApp Auto-Reply] Failed for lead #${lead.id || 'test'} (+${recipient}):`, errMsg);
+
+  if (lead.id) {
+    await LeadActivity.create({
+      lead_id: lead.id,
+      user_id: null,
+      action: 'WhatsApp Auto-Reply Failed',
+      description: `Failed to send WhatsApp auto-reply to +${recipient}: ${errMsg}${errCode ? ` (Code ${errCode})` : ''}`
+    }).catch(() => {});
+  }
+
+  return { sent: false, error: errMsg, errorCode: errCode };
+}
+
 /**
- * Triggers an automated WhatsApp reply to the customer AND forwards lead details
- * to the company's configured WhatsApp numbers when enabled.
- *
- * - For inbound Meta Cloud API WhatsApp chats (`isInboundWhatsAppChat = true`), sends a free-form
- *   text reply inside the 24-hour customer service window (or falls back to template if configured).
- * - For non-WhatsApp lead sources (Contact Form, Facebook Ads, Justdial, Website Widget, Manual),
- *   Meta requires an approved Template Message (`whatsapp_template_name`).
+ * Triggers automated customer WhatsApp reply AND forwards lead details to team WhatsApp / Telegram.
  */
 async function sendLeadWhatsAppAutoReply({
   company,
@@ -324,124 +430,21 @@ async function sendLeadWhatsAppAutoReply({
       return { sent: false, skipped: true, reason: 'Company not found' };
     }
 
-    const forwardPromise = targetCompany.whatsapp_lead_forward_enabled
-      ? sendLeadWhatsAppForward({ company: targetCompany, lead, skipDuplicateCheck })
-      : Promise.resolve({ sent: false, skipped: true, reason: 'Team WhatsApp lead forwarding disabled' });
+    const [customerResult, forwardResult, telegramResult] = await Promise.all([
+      dispatchCustomerWhatsAppReply({ targetCompany, lead, isInboundWhatsAppChat, skipDuplicateCheck }),
+      targetCompany.whatsapp_lead_forward_enabled
+        ? sendLeadWhatsAppForward({ company: targetCompany, lead, skipDuplicateCheck })
+        : Promise.resolve({ sent: false, skipped: true, reason: 'Team WhatsApp lead forwarding disabled' }),
+      targetCompany.telegram_lead_forward_enabled
+        ? sendLeadTelegramForward({ company: targetCompany, lead, skipDuplicateCheck })
+        : Promise.resolve({ sent: false, skipped: true, reason: 'Telegram lead forwarding disabled' })
+    ]);
 
-    if (!lead.phone) {
-      const forwardResult = await forwardPromise;
-      return { sent: false, skipped: true, reason: 'Lead has no phone number', forwardResult };
-    }
-
-    if (!targetCompany.whatsapp_auto_reply_enabled) {
-      const forwardResult = await forwardPromise;
-      return { sent: false, skipped: true, reason: 'WhatsApp auto-reply disabled for company', forwardResult };
-    }
-
-    const phoneNumberId = targetCompany.whatsapp_phone_number_id;
-    const accessToken = targetCompany.whatsapp_access_token;
-    if (!phoneNumberId || !accessToken) {
-      const forwardResult = await forwardPromise;
-      return { sent: false, skipped: true, reason: 'Missing WhatsApp Phone Number ID or Access Token', forwardResult };
-    }
-
-    const recipient = normalizeWhatsAppRecipient(lead.phone, targetCompany.whatsapp_default_country_code || '91');
-    if (!recipient) {
-      const forwardResult = await forwardPromise;
-      return { sent: false, skipped: true, reason: `Invalid phone number format: ${lead.phone}`, forwardResult };
-    }
-
-    // Prevent spamming the same lead within 12 hours on duplicate webhook/form retries
-    if (!skipDuplicateCheck && lead.id) {
-      const recentAutoReply = await LeadActivity.findOne({
-        where: {
-          lead_id: lead.id,
-          action: 'WhatsApp Auto-Reply Sent',
-          created_at: { [Op.gte]: new Date(Date.now() - 12 * 60 * 60 * 1000) }
-        }
-      });
-      if (recentAutoReply) {
-        const forwardResult = await forwardPromise;
-        return { sent: false, skipped: true, reason: 'Auto-reply already sent within last 12h', forwardResult };
-      }
-    }
-
-    const leadName = `${lead.first_name || ''} ${lead.last_name || ''}`.trim() || 'there';
-    const companyName = targetCompany.company_name || 'Our Team';
-    const templateName = (targetCompany.whatsapp_template_name || '').trim();
-    const languageCode = (targetCompany.whatsapp_template_language || 'en_US').trim();
-    const welcomeText = (targetCompany.whatsapp_welcome_message || '').trim();
-
-    let apiResult;
-    let modeUsed;
-
-    if (isInboundWhatsAppChat) {
-      const textBody = welcomeText
-        ? renderMessageTemplate(welcomeText, { leadName, companyName })
-        : `Hi ${leadName}, thank you for messaging ${companyName}! We have received your enquiry and our team will reply shortly.`;
-
-      modeUsed = 'text';
-      apiResult = await postMetaWhatsAppMessage(phoneNumberId, accessToken, {
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to: recipient,
-        type: 'text',
-        text: { preview_url: false, body: textBody }
-      });
-    } else if (templateName) {
-      modeUsed = `template:${templateName}`;
-      apiResult = await sendMetaTemplateWithParamFallback({
-        phoneNumberId,
-        accessToken,
-        to: recipient,
-        templateName,
-        languageCode,
-        leadName,
-        companyName
-      });
-    } else {
-      // No approved template configured; cannot initiate out-of-window Meta WhatsApp conversation safely
-      if (lead.id) {
-        await LeadActivity.create({
-          lead_id: lead.id,
-          user_id: null,
-          action: 'WhatsApp Auto-Reply Skipped',
-          description: 'WhatsApp auto-reply is enabled, but no Approved Template Name is configured in Settings → WhatsApp for non-chat lead sources.'
-        }).catch(() => {});
-      }
-      const forwardResult = await forwardPromise;
-      return { sent: false, skipped: true, reason: 'No approved WhatsApp template configured', forwardResult };
-    }
-
-    const forwardResult = await forwardPromise;
-
-    if (apiResult?.ok && !apiResult?.data?.error) {
-      const waMessageId = apiResult.data?.messages?.[0]?.id || 'accepted';
-      if (lead.id) {
-        await LeadActivity.create({
-          lead_id: lead.id,
-          user_id: null,
-          action: 'WhatsApp Auto-Reply Sent',
-          description: `Instant WhatsApp auto-reply (${modeUsed}) sent to +${recipient} • Message ID: ${waMessageId}`
-        }).catch(() => {});
-      }
-      return { sent: true, recipient, modeUsed, messageId: waMessageId, forwardResult };
-    }
-
-    const errMsg = apiResult?.data?.error?.message || `Meta Graph API returned HTTP ${apiResult?.status || 'error'}`;
-    const errCode = apiResult?.data?.error?.code;
-    console.warn(`[WhatsApp Auto-Reply] Failed for lead #${lead.id || 'test'} (+${recipient}):`, errMsg);
-
-    if (lead.id) {
-      await LeadActivity.create({
-        lead_id: lead.id,
-        user_id: null,
-        action: 'WhatsApp Auto-Reply Failed',
-        description: `Failed to send WhatsApp auto-reply to +${recipient}: ${errMsg}${errCode ? ` (Code ${errCode})` : ''}`
-      }).catch(() => {});
-    }
-
-    return { sent: false, error: errMsg, errorCode: errCode, forwardResult };
+    return {
+      ...customerResult,
+      forwardResult,
+      telegramResult
+    };
   } catch (err) {
     console.error('[WhatsApp Auto-Reply] Unexpected error:', err);
     return { sent: false, error: err.message };

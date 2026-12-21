@@ -87,6 +87,19 @@ const Company = sequelize.define('Company', {
     type: DataTypes.STRING,
     allowNull: true
   },
+  telegram_lead_forward_enabled: {
+    type: DataTypes.BOOLEAN,
+    defaultValue: false,
+    allowNull: false
+  },
+  telegram_bot_token: {
+    type: DataTypes.STRING(255),
+    allowNull: true
+  },
+  telegram_chat_ids: {
+    type: DataTypes.TEXT,
+    allowNull: true
+  },
   social_sync_interval: {
     type: DataTypes.STRING(16),
     defaultValue: '6h',

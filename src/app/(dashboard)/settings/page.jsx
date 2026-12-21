@@ -140,6 +140,18 @@ export default function SettingsPage() {
   const [waTestMode, setWaTestMode] = useState('template');
   const [waTesting, setWaTesting] = useState(false);
 
+  // Telegram Instant Lead Alerts states
+  const [tgForward, setTgForward] = useState({
+    telegram_lead_forward_enabled: false,
+    telegram_bot_token: '',
+    telegram_chat_ids: ''
+  });
+  const [tgSaving, setTgSaving] = useState(false);
+  const [tgSaved, setTgSaved] = useState(false);
+  const [showTgToken, setShowTgToken] = useState(false);
+  const [tgDetecting, setTgDetecting] = useState(false);
+  const [tgTesting, setTgTesting] = useState(false);
+
   // Custom Cloud VoIP states (only visible when Super Admin enables voip_enabled)
   const [voipSettings, setVoipSettings] = useState({
     voip_enabled: false,
@@ -283,6 +295,11 @@ export default function SettingsPage() {
                   whatsapp_lead_forward_enabled: Boolean(d.company.whatsapp_lead_forward_enabled),
                   whatsapp_lead_forward_numbers: d.company.whatsapp_lead_forward_numbers || '',
                   whatsapp_lead_forward_template_name: d.company.whatsapp_lead_forward_template_name || ''
+                });
+                setTgForward({
+                  telegram_lead_forward_enabled: Boolean(d.company.telegram_lead_forward_enabled),
+                  telegram_bot_token: d.company.telegram_bot_token || '',
+                  telegram_chat_ids: d.company.telegram_chat_ids || ''
                 });
                 setVoipSettings({
                   voip_enabled: Boolean(d.company.voip_enabled),
@@ -472,6 +489,94 @@ export default function SettingsPage() {
       showError('Error', err.message || 'Failed to send test WhatsApp message.');
     } finally {
       setWaTesting(false);
+    }
+  };
+
+  // Save Telegram Instant Lead Alert settings
+  const handleTgForwardSubmit = async (e) => {
+    e.preventDefault();
+    setTgSaving(true);
+    setTgSaved(false);
+    try {
+      const res = await fetch('/api/settings/company', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...company,
+          ...tgForward,
+          company_id: company.id || currentUser?.companyId || currentUser?.company_id
+        })
+      });
+      if (res.ok) {
+        setTgSaved(true);
+        setTimeout(() => setTgSaved(false), 3000);
+        Toast.fire({ icon: 'success', title: 'Telegram lead alerts saved' });
+      } else {
+        const err = await res.json();
+        showError('Save Failed', err.error || 'Failed to save Telegram alert settings.');
+      }
+    } catch (err) {
+      showError('Error', err.message || 'Failed to save Telegram alert settings.');
+    } finally {
+      setTgSaving(false);
+    }
+  };
+
+  const handleTgDetectChats = async () => {
+    if (!tgForward.telegram_bot_token.trim()) {
+      showError('Bot Token Required', 'Paste your Telegram Bot Token from @BotFather first.');
+      return;
+    }
+    setTgDetecting(true);
+    try {
+      const cid = company.id || currentUser?.companyId || currentUser?.company_id || '';
+      const res = await fetch(`/api/settings/telegram-test?companyId=${encodeURIComponent(cid)}&botToken=${encodeURIComponent(tgForward.telegram_bot_token.trim())}`);
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.chats) && data.chats.length > 0) {
+        const existingIds = tgForward.telegram_chat_ids
+          .split(/[\n,;]+/)
+          .map(s => s.trim())
+          .filter(Boolean);
+        const merged = Array.from(new Set([...existingIds, ...data.chats.map(c => c.id)]));
+        setTgForward(prev => ({ ...prev, telegram_chat_ids: merged.join(', ') }));
+        showSuccess('Chat ID(s) Detected', `Added: ${data.chats.map(c => `${c.label} (${c.id})`).join(', ')}`);
+      } else if (res.ok) {
+        showAlert('No Messages Found Yet', 'Open your bot in Telegram, tap Start (or send "Hi"), then click Auto-Detect again.');
+      } else {
+        showError('Detection Failed', data.error || 'Could not reach Telegram Bot API.');
+      }
+    } catch (err) {
+      showError('Error', err.message || 'Failed detecting Telegram chats.');
+    } finally {
+      setTgDetecting(false);
+    }
+  };
+
+  const handleTgTestSend = async () => {
+    if (!tgForward.telegram_bot_token.trim() || !tgForward.telegram_chat_ids.trim()) {
+      showError('Missing Fields', 'Enter both Bot Token and Chat ID(s) before testing.');
+      return;
+    }
+    setTgTesting(true);
+    try {
+      const res = await fetch('/api/settings/telegram-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          company_id: company.id || currentUser?.companyId || currentUser?.company_id,
+          ...tgForward
+        })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showSuccess('Telegram Alert Sent', data.message || 'Check your Telegram for the test lead + 1-tap WhatsApp button!');
+      } else {
+        showError('Send Failed', data.error || 'Telegram API rejected the test message.');
+      }
+    } catch (err) {
+      showError('Error', err.message || 'Failed to send test Telegram alert.');
+    } finally {
+      setTgTesting(false);
     }
   };
 
@@ -1607,6 +1712,137 @@ export default function SettingsPage() {
         {/* WhatsApp Widget & Cloud Auto-Reply Integration Tab */}
         {currentUser?.role !== 'staff' && (
           <TabsContent value="whatsapp" className="space-y-6">
+            {/* Zero-Approval Instant Lead Alerts via Telegram + 1-Tap Chat on WhatsApp Button */}
+            <Card className="border-sky-200 bg-white text-slate-700 max-w-4xl shadow-xs">
+              <CardHeader className="border-b border-slate-100 pb-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-50 border border-sky-200 text-sky-600 shadow-xs">
+                      <MessageCircle className="h-6 w-6" />
+                    </div>
+                    <div>
+                      <CardTitle className="text-lg text-slate-900 font-bold flex items-center gap-2">
+                        Instant Lead Alerts + 1-Tap WhatsApp Button (Telegram)
+                        <span className="text-[11px] font-semibold bg-sky-100 text-sky-800 px-2 py-0.5 rounded-full">
+                          100% Free • Zero Meta Approval
+                        </span>
+                      </CardTitle>
+                      <CardDescription className="text-xs text-slate-500 mt-0.5">
+                        Receive every new CRM lead instantly on your phone with a 1-tap &ldquo;Chat on WhatsApp&rdquo; button — no templates or Meta sandbox limits.
+                      </CardDescription>
+                    </div>
+                  </div>
+                  <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                    tgForward.telegram_lead_forward_enabled
+                      ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                      : 'bg-slate-100 text-slate-600 border border-slate-200'
+                  }`}>
+                    {tgForward.telegram_lead_forward_enabled ? 'Alerts Active' : 'Disabled'}
+                  </span>
+                </div>
+              </CardHeader>
+              <form onSubmit={handleTgForwardSubmit}>
+                <CardContent className="space-y-4 pt-5">
+                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">Enable Instant Lead Alerts with 1-Tap WhatsApp Link</p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Sends Name, Phone, Source &amp; Message immediately to your Telegram + a button that opens WhatsApp directly to message the lead.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0 ml-4">
+                      <input
+                        type="checkbox"
+                        checked={tgForward.telegram_lead_forward_enabled}
+                        onChange={(e) => setTgForward(prev => ({ ...prev, telegram_lead_forward_enabled: e.target.checked }))}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sky-600"></div>
+                    </label>
+                  </div>
+
+                  <div className="rounded-lg bg-sky-50/70 border border-sky-200 p-3.5 text-[11px] text-sky-950 space-y-1">
+                    <p className="font-bold text-xs">60-Second Setup (Works 24/7 Forever):</p>
+                    <ol className="list-decimal pl-4 space-y-0.5 text-sky-900">
+                      <li>Open Telegram, search <strong>@BotFather</strong>, send <code>/newbot</code>, and paste the Bot Token below.</li>
+                      <li>Open your new bot in Telegram and tap <strong>Start</strong> (or add the bot to your sales Telegram group and send &ldquo;Hi&rdquo;).</li>
+                      <li>Click <strong>Auto-Detect Chat ID</strong> below, then click <strong>Save</strong> and <strong>Send Test Alert</strong>.</li>
+                    </ol>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="font-semibold text-slate-700">Telegram Bot Token *</label>
+                        <button
+                          type="button"
+                          onClick={() => setShowTgToken(!showTgToken)}
+                          className="text-[11px] text-indigo-600 hover:text-indigo-700 flex items-center gap-1 cursor-pointer"
+                        >
+                          {showTgToken ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                          {showTgToken ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
+                      <Input
+                        type={showTgToken ? 'text' : 'password'}
+                        value={tgForward.telegram_bot_token}
+                        onChange={(e) => setTgForward(prev => ({ ...prev, telegram_bot_token: e.target.value }))}
+                        placeholder="123456789:AAH..."
+                        className="bg-white font-mono text-xs h-9"
+                        required={tgForward.telegram_lead_forward_enabled}
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="font-semibold text-slate-700">Telegram Chat ID(s) *</label>
+                        <button
+                          type="button"
+                          disabled={tgDetecting}
+                          onClick={handleTgDetectChats}
+                          className="text-[11px] font-semibold text-sky-600 hover:text-sky-700 flex items-center gap-1 cursor-pointer"
+                        >
+                          {tgDetecting ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                          Auto-Detect Chat ID
+                        </button>
+                      </div>
+                      <Input
+                        value={tgForward.telegram_chat_ids}
+                        onChange={(e) => setTgForward(prev => ({ ...prev, telegram_chat_ids: e.target.value }))}
+                        placeholder="e.g. 987654321, -1001234567890"
+                        className="bg-white font-mono text-xs h-9"
+                        required={tgForward.telegram_lead_forward_enabled}
+                      />
+                      <p className="text-[11px] text-slate-400">Personal Chat ID or Group ID (supports multiple comma-separated IDs).</p>
+                    </div>
+                  </div>
+                </CardContent>
+                <CardFooter className="border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/40 py-3">
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={tgTesting}
+                      onClick={handleTgTestSend}
+                      className="h-8 text-xs border-sky-300 text-sky-700 hover:bg-sky-50"
+                    >
+                      {tgTesting ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> : <MessageCircle className="h-3.5 w-3.5 mr-1.5" />}
+                      Send Test Lead Alert
+                    </Button>
+                    {tgSaved && (
+                      <span className="flex items-center gap-1 text-xs text-emerald-600 font-medium">
+                        <CheckCircle2 className="h-4 w-4" /> Saved!
+                      </span>
+                    )}
+                  </div>
+                  <Button type="submit" disabled={tgSaving} className="bg-sky-600 hover:bg-sky-700 text-white text-xs">
+                    {tgSaving && <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />}
+                    Save Telegram Alert Settings
+                  </Button>
+                </CardFooter>
+              </form>
+            </Card>
+
             {/* Instant Auto-Reply via Official Meta WhatsApp Cloud API */}
             <Card className="border-slate-200 bg-white text-slate-700 max-w-4xl shadow-xs">
               <CardHeader className="border-b border-slate-100 pb-5">
