@@ -75,37 +75,54 @@ async function sendMetaTemplateWithParams({
   languageCode,
   paramCandidates = []
 }) {
+  const primaryLang = (languageCode || 'en_US').trim() || 'en_US';
+  const langCandidates = [primaryLang];
+  for (const fallbackLang of ['en_US', 'en', 'en_GB']) {
+    if (!langCandidates.includes(fallbackLang)) langCandidates.push(fallbackLang);
+  }
+
   const paramSets = [];
   for (let len = paramCandidates.length; len >= 0; len--) {
     paramSets.push(paramCandidates.slice(0, len));
   }
 
   let lastResult = null;
-  for (const params of paramSets) {
-    const payload = {
-      messaging_product: 'whatsapp',
-      recipient_type: 'individual',
-      to,
-      type: 'template',
-      template: {
-        name: templateName,
-        language: { code: languageCode || 'en_US' },
-        ...(params.length > 0
-          ? { components: [{ type: 'body', parameters: params.map(v => ({ type: 'text', text: String(v || 'N/A').slice(0, 250) })) }] }
-          : {})
+  for (const lang of langCandidates) {
+    let translationMissing = false;
+    for (const params of paramSets) {
+      const payload = {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to,
+        type: 'template',
+        template: {
+          name: templateName,
+          language: { code: lang },
+          ...(params.length > 0
+            ? { components: [{ type: 'body', parameters: params.map(v => ({ type: 'text', text: String(v || 'N/A').slice(0, 250) })) }] }
+            : {})
+        }
+      };
+
+      const res = await postMetaWhatsAppMessage(phoneNumberId, accessToken, payload);
+      lastResult = res;
+      if (res.ok && !res.data?.error) {
+        return res;
       }
-    };
 
-    const res = await postMetaWhatsAppMessage(phoneNumberId, accessToken, payload);
-    lastResult = res;
-    if (res.ok && !res.data?.error) {
-      return res;
+      const errCode = Number(res.data?.error?.code || 0);
+      if (errCode === 132001) {
+        // Translation for this language code does not exist; try next fallback language
+        translationMissing = true;
+        break;
+      }
+      // 132000 = template parameter count mismatch; retry with fewer parameters
+      if (errCode !== 132000) {
+        return res;
+      }
     }
-
-    const errCode = Number(res.data?.error?.code || 0);
-    // 132000 = template parameter count mismatch; retry with fewer parameters
-    if (errCode !== 132000) {
-      return res;
+    if (!translationMissing) {
+      return lastResult;
     }
   }
   return lastResult;

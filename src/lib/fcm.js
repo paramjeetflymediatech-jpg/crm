@@ -1,35 +1,39 @@
-const { initializeApp, cert } = require('firebase-admin/app');
+const { initializeApp, getApps, getApp, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 
 let messaging = null;
 
 try {
-  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (serviceAccountJson) {
-    let serviceAccount;
-    if (serviceAccountJson.trim().startsWith('{')) {
-      serviceAccount = JSON.parse(serviceAccountJson);
-    } else {
-      // It's a file path
-      const fs = require('fs');
-      const path = require('path');
-      const resolvedPath = path.resolve(process.cwd(), serviceAccountJson);
-      if (fs.existsSync(resolvedPath)) {
-        serviceAccount = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
-      } else {
-        console.warn(`[FCM] Service account file not found at ${resolvedPath}`);
-      }
-    }
-
-    if (serviceAccount) {
-      const app = initializeApp({
-        credential: cert(serviceAccount)
-      });
-      messaging = getMessaging(app);
-      console.log('[FCM] Firebase Admin SDK initialized successfully.');
-    }
+  if (getApps().length > 0) {
+    messaging = getMessaging(getApp());
   } else {
-    console.warn('[FCM] FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not set. Push notifications will be disabled.');
+    const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    if (serviceAccountJson) {
+      let serviceAccount;
+      if (serviceAccountJson.trim().startsWith('{')) {
+        serviceAccount = JSON.parse(serviceAccountJson);
+      } else {
+        // It's a file path
+        const fs = require('fs');
+        const path = require('path');
+        const resolvedPath = path.resolve(process.cwd(), serviceAccountJson);
+        if (fs.existsSync(resolvedPath)) {
+          serviceAccount = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
+        } else {
+          console.warn(`[FCM] Service account file not found at ${resolvedPath}`);
+        }
+      }
+
+      if (serviceAccount) {
+        const app = getApps().length > 0
+          ? getApp()
+          : initializeApp({ credential: cert(serviceAccount) });
+        messaging = getMessaging(app);
+        console.log('[FCM] Firebase Admin SDK initialized successfully.');
+      }
+    } else {
+      console.warn('[FCM] FIREBASE_SERVICE_ACCOUNT_JSON environment variable is not set. Push notifications will be disabled.');
+    }
   }
 } catch (error) {
   console.error('[FCM] Error initializing Firebase Admin SDK:', error.message);
