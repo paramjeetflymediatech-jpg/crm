@@ -19,7 +19,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSelector } from 'react-redux';
 import { RootState } from '../store';
-import { mobileApiFetch, uploadCallRecording } from '../api/client';
+import { mobileApiFetch, uploadCallRecording, fetchVoipStatus, triggerVoipCall } from '../api/client';
 import { TOKENS } from '../theme/tokens';
 import { 
   Search, 
@@ -180,6 +180,17 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
   const [callLogNotes, setCallLogNotes] = useState('');
   const [callLogSubmitting, setCallLogSubmitting] = useState(false);
 
+  // Cloud VoIP (FreeSWITCH) Click-to-Call States
+  const [voipStatus, setVoipStatus] = useState<{ enabled: boolean; didNumber?: string | null; agentPhone?: string }>({
+    enabled: false,
+    didNumber: null,
+    agentPhone: ''
+  });
+  const [voipModalVisible, setVoipModalVisible] = useState(false);
+  const [voipTargetLead, setVoipTargetLead] = useState<any>(null);
+  const [voipAgentPhone, setVoipAgentPhone] = useState('');
+  const [voipCalling, setVoipCalling] = useState(false);
+
   // Recording Attachment States
   const [attachedRecording, setAttachedRecording] = useState<AudioRecordingFile | null>(null);
   const [isScanningRecording, setIsScanningRecording] = useState(false);
@@ -275,10 +286,11 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
   useEffect(() => {
     const fetchMetadata = async () => {
       try {
-        const [resStatus, resSource, resUsers] = await Promise.all([
+        const [resStatus, resSource, resUsers, resVoip] = await Promise.all([
           mobileApiFetch('/api/leads/statuses'),
           mobileApiFetch('/api/leads/sources'),
-          mobileApiFetch('/api/users')
+          mobileApiFetch('/api/users'),
+          fetchVoipStatus().catch(() => null)
         ]);
 
         if (resStatus.ok) {
@@ -310,6 +322,16 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
         if (resUsers.ok) {
           const d = await resUsers.json();
           setTeam(d.users || []);
+        }
+
+        if (resVoip && resVoip.ok) {
+          const d = await resVoip.json();
+          setVoipStatus({
+            enabled: Boolean(d.enabled),
+            didNumber: d.didNumber || null,
+            agentPhone: d.agentPhone || ''
+          });
+          if (d.agentPhone) setVoipAgentPhone(d.agentPhone);
         }
       } catch (err) {
         console.error('Metadata error:', err);
@@ -788,6 +810,46 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
       Alert.alert('Error', err.message || 'An error occurred while saving call log.');
     } finally {
       setCallLogSubmitting(false);
+    }
+  };
+
+  const handleOpenVoipDial = (lead?: any) => {
+    if (!lead?.phone) return;
+    setVoipTargetLead(lead);
+    setVoipAgentPhone(prev => prev || voipStatus.agentPhone || currentUser?.phone || '');
+    setVoipModalVisible(true);
+  };
+
+  const handleSubmitVoipCall = async () => {
+    if (!voipTargetLead?.phone) return;
+    if (!voipAgentPhone.trim()) {
+      Alert.alert('Phone Required', 'Enter your mobile number or SIP extension so FreeSWITCH can ring you first.');
+      return;
+    }
+    try {
+      setVoipCalling(true);
+      const res = await triggerVoipCall({
+        leadId: voipTargetLead.id,
+        phoneNumber: voipTargetLead.phone,
+        agentPhone: voipAgentPhone.trim()
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setVoipModalVisible(false);
+        Alert.alert(
+          'VoIP Call Triggered',
+          data.message || 'Your mobile will ring first, then connect to the lead and record both voices automatically.'
+        );
+        if (selectedLead?.id === voipTargetLead.id) {
+          handleOpenDetail(voipTargetLead);
+        }
+      } else {
+        Alert.alert('VoIP Call Failed', data.error || 'Unable to start Cloud VoIP call.');
+      }
+    } catch (err: any) {
+      Alert.alert('Error', err.message || 'Failed contacting VoIP bridge.');
+    } finally {
+      setVoipCalling(false);
     }
   };
 
@@ -1801,7 +1863,7 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
                   <Text style={styles.profileMetaText}>Assigned: {selectedLead?.AssignedUser?.name || 'Unassigned'}</Text>
                 </View>
 
-                {/* Quick Action Buttons (Call / WhatsApp / Email) */}
+                {/* Quick Action Buttons (Call / Cloud VoIP / WhatsApp / Email) */}
                 <View style={styles.quickContactsBar}>
                   <TouchableOpacity 
                     style={[styles.quickContactBtn, !selectedLead?.phone && styles.quickContactDisabled]}
@@ -1809,8 +1871,19 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
                     disabled={!selectedLead?.phone}
                   >
                     <Phone size={16} color={selectedLead?.phone ? '#059669' : '#94a3b8'} />
-                    <Text style={[styles.quickContactText, !selectedLead?.phone && { color: '#94a3b8' }]}>Call</Text>
+                    <Text style={[styles.quickContactText, !selectedLead?.phone && { color: '#94a3b8' }]}>SIM Call</Text>
                   </TouchableOpacity>
+
+                  {voipStatus.enabled && (
+                    <TouchableOpacity 
+                      style={[styles.quickContactBtn, !selectedLead?.phone && styles.quickContactDisabled]}
+                      onPress={() => handleOpenVoipDial(selectedLead)}
+                      disabled={!selectedLead?.phone}
+                    >
+                      <PhoneCall size={16} color={selectedLead?.phone ? '#4f46e5' : '#94a3b8'} />
+                      <Text style={[styles.quickContactText, { color: selectedLead?.phone ? '#4f46e5' : '#94a3b8' }]}>VoIP Call</Text>
+                    </TouchableOpacity>
+                  )}
 
                   <TouchableOpacity 
                     style={[styles.quickContactBtn, !selectedLead?.phone && styles.quickContactDisabled]}
@@ -2115,6 +2188,79 @@ export default function LeadsScreen({ initialLeadId, clearInitialLeadId, openCre
               </View>
             </ScrollView>
           )}
+        </View>
+      </Modal>
+
+      {/* 2-Legged FreeSWITCH Cloud VoIP Call Modal */}
+      <Modal
+        animationType="fade"
+        transparent
+        visible={voipModalVisible}
+        onRequestClose={() => setVoipModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={{ width: '100%' }}
+          >
+            <View style={styles.callModalCard}>
+              <View style={styles.createModalHeader}>
+                <View>
+                  <Text style={styles.createModalTitle}>Cloud VoIP Call</Text>
+                  <Text style={styles.createModalSubtitle}>
+                    Auto-recorded 2-way call via FreeSWITCH
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={styles.closeModalBtn}
+                  onPress={() => setVoipModalVisible(false)}
+                >
+                  <X size={20} color="#64748b" />
+                </TouchableOpacity>
+              </View>
+
+              <View style={{ padding: 16 }}>
+                <Text style={styles.callFieldLabel}>Customer Phone</Text>
+                <Text style={{ fontSize: 14, fontWeight: '700', color: '#0f172a', marginBottom: 12 }}>
+                  {voipTargetLead?.phone || 'N/A'}
+                  {voipStatus.didNumber ? `  •  DID: ${voipStatus.didNumber}` : ''}
+                </Text>
+
+                <Text style={styles.callFieldLabel}>Your Mobile Number or SIP Extension</Text>
+                <TextInput
+                  style={[styles.formInput, { marginBottom: 8 }]}
+                  placeholder="e.g. +919888484310 or 1001"
+                  placeholderTextColor="#94a3b8"
+                  keyboardType="phone-pad"
+                  value={voipAgentPhone}
+                  onChangeText={setVoipAgentPhone}
+                />
+                <Text style={{ fontSize: 11, color: '#64748b', marginBottom: 16 }}>
+                  FreeSWITCH rings your phone first, then bridges the customer and records both voices cleanly in stereo.
+                </Text>
+
+                <View style={{ flexDirection: 'row', gap: 10 }}>
+                  <TouchableOpacity
+                    style={styles.callCancelBtn}
+                    onPress={() => setVoipModalVisible(false)}
+                  >
+                    <Text style={styles.callCancelText}>Cancel</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.callSaveBtn, { backgroundColor: '#4f46e5' }]}
+                    onPress={handleSubmitVoipCall}
+                    disabled={voipCalling}
+                  >
+                    {voipCalling ? (
+                      <ActivityIndicator size="small" color="#ffffff" />
+                    ) : (
+                      <Text style={styles.callSaveText}>Start VoIP Call</Text>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
         </View>
       </Modal>
     </View>

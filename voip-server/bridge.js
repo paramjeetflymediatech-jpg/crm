@@ -67,7 +67,7 @@ function buildDialEndpoint(number, trunkGateway) {
 /**
  * Send a raw FreeSWITCH ESL bgapi originate command via TCP (default port 8021)
  */
-function originateFreeSwitch({ callSid, fromNumber, toNumber, didNumber, context, recordPath }) {
+function originateFreeSwitch({ callSid, fromNumber, toNumber, didNumber, context, recordPath, webhookUrl = '', webhookSecret = '' }) {
   const host = process.env.FS_HOST || '127.0.0.1';
   const port = parseInt(process.env.FS_PORT || '8021', 10);
   const password = process.env.FS_PASSWORD || 'ClueCon';
@@ -81,7 +81,9 @@ function originateFreeSwitch({ callSid, fromNumber, toNumber, didNumber, context
     `origination_uuid=${callSid}`,
     `origination_caller_id_number=${callerId}`,
     `RECORD_STEREO=true`,
-    `crm_record_file=${recordPath}`
+    `crm_record_file=${recordPath}`,
+    ...(webhookUrl ? [`crm_webhook_url=${webhookUrl}`] : []),
+    ...(webhookSecret ? [`crm_webhook_secret=${webhookSecret}`] : [])
   ].join(',');
 
   const command = `bgapi originate {${vars}}${legA} ${destNumber} XML ${context || 'crm-outbound'}\n\n`;
@@ -271,7 +273,16 @@ const server = http.createServer(async (req, res) => {
       }
 
       const recordPath = path.join(RECORDINGS_DIR, `${callSid}.wav`);
-      const params = { callSid, fromNumber, toNumber, didNumber, context, recordPath };
+      const params = {
+        callSid,
+        fromNumber,
+        toNumber,
+        didNumber,
+        context,
+        recordPath,
+        webhookUrl: String(body.webhook_url || '').trim(),
+        webhookSecret: String(body.webhook_secret || '').trim()
+      };
 
       const engine = (body.provider || ENGINE).toLowerCase();
       if (engine === 'asterisk') {

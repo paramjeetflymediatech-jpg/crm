@@ -1,42 +1,65 @@
-<!-- FreeSWITCH Dialplan Template for Self-Hosted CRM Cloud VoIP -->
-<!-- Place gateway XML under /etc/freeswitch/sip_profiles/external/my_sip_trunk.xml -->
+<!-- FreeSWITCH Dialplan Template for Self-Hosted CRM Cloud VoIP (Hostinger Ubuntu 24.04 Source Install) -->
 <!--
-<include>
-  <gateway name="my_sip_trunk">
-    <param name="username" value="YOUR_TRUNK_USERNAME"/>
-    <param name="password" value="YOUR_TRUNK_PASSWORD"/>
-    <param name="proxy" value="sip.yourtelecom.in"/>
-    <param name="register" value="true"/>
-    <param name="caller-id-in-from" value="true"/>
-  </gateway>
-</include>
+  Source-compiled FreeSWITCH config directory: /usr/local/freeswitch/conf/
+
+  1. Indian SIP Trunk Gateway XML -> /usr/local/freeswitch/conf/sip_profiles/external/my_sip_trunk.xml
+  <include>
+    <gateway name="my_sip_trunk">
+      <param name="username" value="YOUR_TRUNK_USERNAME"/>
+      <param name="password" value="YOUR_TRUNK_PASSWORD"/>
+      <param name="proxy" value="sip.yourtelecom.in"/>
+      <param name="register" value="true"/>
+      <param name="caller-id-in-from" value="true"/>
+    </gateway>
+  </include>
+
+  2. Install script setup-freeswitch-ubuntu24.sh automatically copies this dialplan to:
+     /usr/local/freeswitch/conf/dialplan/crm-outbound.xml
+     and symlinks hangup-upload.sh to /usr/local/bin/crm-hangup-upload.sh
 -->
 
-<!-- Place dialplan XML under /etc/freeswitch/dialplan/crm-outbound.xml -->
 <include>
+  <!-- Outbound 2-Legged Click-to-Call Context (Stereo Recording -> MP3 -> Auto Cleanup) -->
   <context name="crm-outbound">
-    <!-- 2-Legged Outbound Bridge with 2-Way Stereo Recording -->
-    <extension name="crm_click_to_call">
-      <condition field="destination_number" expression="^(\+?\d{7,15})$">
+    <!-- A. Internal SIP Softphone Extensions (1001..1019) for Testing Without SIP Trunk -->
+    <extension name="crm_internal_sip_extension">
+      <condition field="destination_number" expression="^(\d{2,6})$">
         <action application="set" data="RECORD_STEREO=true"/>
+        <action application="set" data="session_in_hangup_hook=true"/>
         <action application="set" data="recording_follow_transfer=true"/>
         <action application="record_session" data="${crm_record_file}"/>
-        <action application="set" data="api_hangup_hook=system curl -s -X POST https://YOUR_CRM_DOMAIN/api/calls/voip/webhook -H 'x-voip-secret: YOUR_WEBHOOK_SECRET' -F 'call_sid=${uuid}' -F 'status=completed' -F 'duration=${billsec}' -F 'direction=outbound' -F 'file=@${crm_record_file}'"/>
+        <action application="set" data="api_hangup_hook=system /usr/local/bin/crm-hangup-upload.sh '${uuid}' 'outbound' '${caller_id_number}' '${caller_id_number}' '$1' '${hangup_cause}' '${billsec}' '${crm_record_file}' '${crm_webhook_url}' '${crm_webhook_secret}'"/>
+        <action application="bridge" data="user/$1"/>
+      </condition>
+    </extension>
+
+    <!-- B. External Mobile / Landline PSTN Numbers (+91...) via Indian SIP Trunk -->
+    <extension name="crm_click_to_call_pstn">
+      <condition field="destination_number" expression="^(\+?\d{7,15})$">
+        <action application="set" data="RECORD_STEREO=true"/>
+        <action application="set" data="session_in_hangup_hook=true"/>
+        <action application="set" data="recording_follow_transfer=true"/>
+        <action application="record_session" data="${crm_record_file}"/>
+        <action application="set" data="api_hangup_hook=system /usr/local/bin/crm-hangup-upload.sh '${uuid}' 'outbound' '${caller_id_number}' '${caller_id_number}' '$1' '${hangup_cause}' '${billsec}' '${crm_record_file}' '${crm_webhook_url}' '${crm_webhook_secret}'"/>
         <action application="bridge" data="sofia/gateway/my_sip_trunk/$1"/>
       </condition>
     </extension>
   </context>
 
-  <!-- Inbound DID Routing into CRM -->
+  <!-- Dynamic Inbound DID Routing Context (Looks up Assigned Rep / Company Admins in CRM) -->
   <context name="public">
     <extension name="crm_inbound_did">
-      <condition field="destination_number" expression="^(911615001234)$">
+      <!-- Matches Indian 10/12-digit DIDs (e.g. 911615001234, +911615001234, 01615001234) -->
+      <condition field="destination_number" expression="^(\+?91\d{10}|0\d{10}|\d{10})$">
         <action application="set" data="RECORD_STEREO=true"/>
+        <action application="set" data="session_in_hangup_hook=true"/>
         <action application="set" data="inbound_rec=/var/lib/voip-recordings/in_${uuid}.wav"/>
+        <action application="set" data="crm_did=$1"/>
+        <action application="set" data="crm_bridge_targets=${system(curl -s -H 'x-voip-secret: YOUR_WEBHOOK_SECRET' 'http://127.0.0.1:3000/api/calls/voip/route?did=$1&amp;caller=${caller_id_number}&amp;trunk=my_sip_trunk&amp;format=bridge')}"/>
         <action application="record_session" data="${inbound_rec}"/>
-        <action application="set" data="api_hangup_hook=system curl -s -X POST https://YOUR_CRM_DOMAIN/api/calls/voip/webhook -H 'x-voip-secret: YOUR_WEBHOOK_SECRET' -F 'call_sid=${uuid}' -F 'direction=inbound' -F 'did_number=$1' -F 'from_number=${caller_id_number}' -F 'to_number=$1' -F 'status=${hangup_cause}' -F 'duration=${billsec}' -F 'file=@${inbound_rec}'"/>
-        <!-- Ring Agent SIP extensions 1001 & 1002 simultaneously, or failover to mobile -->
-        <action application="bridge" data="user/1001,user/1002"/>
+        <action application="set" data="api_hangup_hook=system /usr/local/bin/crm-hangup-upload.sh '${uuid}' 'inbound' '${crm_did}' '${caller_id_number}' '${crm_did}' '${hangup_cause}' '${billsec}' '${inbound_rec}' 'http://127.0.0.1:3000/api/calls/voip/webhook' 'YOUR_WEBHOOK_SECRET'"/>
+        <!-- Rings dynamic CRM targets (falls back to SIP ext 1001 if lookup returns empty) -->
+        <action application="bridge" data="${cond(${crm_bridge_targets} != '' ? ${crm_bridge_targets} : user/1001)}"/>
       </condition>
     </extension>
   </context>

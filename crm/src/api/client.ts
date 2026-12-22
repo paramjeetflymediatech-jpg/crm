@@ -161,3 +161,30 @@ export async function fetchLeadCalls(leadId: number) {
     method: 'GET'
   });
 }
+
+/**
+ * Check if self-hosted Cloud VoIP (FreeSWITCH) is enabled for the current workspace
+ */
+export async function fetchVoipStatus() {
+  return mobileApiFetch('/api/calls/voip/status', {
+    method: 'GET'
+  });
+}
+
+/**
+ * Trigger a 2-legged Cloud VoIP Click-to-Call (rings agent mobile/SIP first, then customer)
+ */
+export async function triggerVoipCall(params: {
+  leadId?: number;
+  phoneNumber: string;
+  agentPhone: string;
+}) {
+  return mobileApiFetch('/api/calls/voip/click-to-call', {
+    method: 'POST',
+    bodyData: {
+      lead_id: params.leadId,
+      phone_number: params.phoneNumber,
+      agent_phone: params.agentPhone
+    }
+  });
+}
