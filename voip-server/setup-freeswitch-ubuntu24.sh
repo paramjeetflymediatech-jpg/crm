@@ -43,18 +43,23 @@ apt-get install -y \
 
 mkdir -p "$SRC_DIR"
 
-# 2. Build libks (v1/v2 SignalWire helper library)
+# 2. Build libks (full clone with git tags required by CMakeLists.txt git-describe)
 if [ ! -d "$SRC_DIR/libks" ]; then
-  git clone --depth 1 https://github.com/signalwire/libks.git "$SRC_DIR/libks"
+  git clone https://github.com/signalwire/libks.git "$SRC_DIR/libks"
+else
+  git -C "$SRC_DIR/libks" fetch --unshallow --tags || git -C "$SRC_DIR/libks" fetch --tags || true
 fi
 cd "$SRC_DIR/libks"
+rm -rf CMakeCache.txt CMakeFiles
 cmake . -DCMAKE_INSTALL_PREFIX=/usr
 make -j"$(nproc)"
 make install
 
 # 3. Build sofia-sip
 if [ ! -d "$SRC_DIR/sofia-sip" ]; then
-  git clone --depth 1 https://github.com/freeswitch/sofia-sip.git "$SRC_DIR/sofia-sip"
+  git clone https://github.com/freeswitch/sofia-sip.git "$SRC_DIR/sofia-sip"
+else
+  git -C "$SRC_DIR/sofia-sip" fetch --tags || true
 fi
 cd "$SRC_DIR/sofia-sip"
 ./bootstrap.sh
