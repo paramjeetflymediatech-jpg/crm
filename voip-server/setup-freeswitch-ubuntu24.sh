@@ -43,58 +43,62 @@ apt-get install -y \
 
 mkdir -p "$SRC_DIR"
 
-# 2. Build libks (full clone with git tags required by CMakeLists.txt git-describe)
-if [ ! -d "$SRC_DIR/libks" ]; then
-  git clone https://github.com/signalwire/libks.git "$SRC_DIR/libks"
-else
-  git -C "$SRC_DIR/libks" fetch --unshallow --tags || git -C "$SRC_DIR/libks" fetch --tags || true
+# 2-5. Compile & Install FreeSWITCH v1.10 (skipped if already installed; pass REBUILD_FS=true to force)
+if [ ! -x "$FS_PREFIX/bin/freeswitch" ] || [ "${REBUILD_FS:-false}" = "true" ]; then
+  if [ ! -d "$SRC_DIR/libks" ]; then
+    git clone https://github.com/signalwire/libks.git "$SRC_DIR/libks"
+  else
+    git -C "$SRC_DIR/libks" fetch --unshallow --tags || git -C "$SRC_DIR/libks" fetch --tags || true
+  fi
+  cd "$SRC_DIR/libks"
+  rm -rf CMakeCache.txt CMakeFiles
+  cmake . -DCMAKE_INSTALL_PREFIX=/usr
+  make -j"$(nproc)"
+  make install
+
+  if [ ! -d "$SRC_DIR/sofia-sip" ]; then
+    git clone https://github.com/freeswitch/sofia-sip.git "$SRC_DIR/sofia-sip"
+  else
+    git -C "$SRC_DIR/sofia-sip" fetch --tags || true
+  fi
+  cd "$SRC_DIR/sofia-sip"
+  ./bootstrap.sh
+  ./configure --prefix=/usr
+  make -j"$(nproc)"
+  make install
+
+  if [ ! -d "$SRC_DIR/spandsp" ]; then
+    git clone https://github.com/freeswitch/spandsp.git "$SRC_DIR/spandsp"
+  fi
+  cd "$SRC_DIR/spandsp"
+  git checkout 0d2e6ac || true
+  ./bootstrap.sh
+  ./configure --prefix=/usr
+  make -j"$(nproc)"
+  make install
+  ldconfig
+
+  if [ ! -d "$SRC_DIR/freeswitch" ]; then
+    git clone https://github.com/signalwire/freeswitch.git -b v1.10 "$SRC_DIR/freeswitch"
+  fi
+  cd "$SRC_DIR/freeswitch"
+  ./bootstrap.sh -j
+
+  sed -i 's|^.*/mod_av$|#&|g' modules.conf || true
+  sed -i 's|^applications/mod_signalwire|#applications/mod_signalwire|g' modules.conf || true
+  sed -i 's|^endpoints/mod_verto|#endpoints/mod_verto|g' modules.conf || true
+
+  ./configure --prefix="$FS_PREFIX" CFLAGS="-Wno-error=deprecated-declarations" CXXFLAGS="-Wno-error=deprecated-declarations"
+  make -j"$(nproc)"
+  make install
+  make cd-sounds-install cd-moh-install
 fi
-cd "$SRC_DIR/libks"
-rm -rf CMakeCache.txt CMakeFiles
-cmake . -DCMAKE_INSTALL_PREFIX=/usr
-make -j"$(nproc)"
-make install
 
-# 3. Build sofia-sip
-if [ ! -d "$SRC_DIR/sofia-sip" ]; then
-  git clone https://github.com/freeswitch/sofia-sip.git "$SRC_DIR/sofia-sip"
-else
-  git -C "$SRC_DIR/sofia-sip" fetch --tags || true
+# Install default FreeSWITCH XML configs if missing (make install does not install conf/ unless make samples is run)
+if [ ! -f "$FS_PREFIX/conf/vars.xml" ] && [ -d "$SRC_DIR/freeswitch" ]; then
+  cd "$SRC_DIR/freeswitch"
+  make samples
 fi
-cd "$SRC_DIR/sofia-sip"
-./bootstrap.sh
-./configure --prefix=/usr
-make -j"$(nproc)"
-make install
-
-# 4. Build spandsp (pinned before breaking v1.10 API commit)
-if [ ! -d "$SRC_DIR/spandsp" ]; then
-  git clone https://github.com/freeswitch/spandsp.git "$SRC_DIR/spandsp"
-fi
-cd "$SRC_DIR/spandsp"
-git checkout 0d2e6ac || true
-./bootstrap.sh
-./configure --prefix=/usr
-make -j"$(nproc)"
-make install
-ldconfig
-
-# 5. Clone & Compile FreeSWITCH v1.10
-if [ ! -d "$SRC_DIR/freeswitch" ]; then
-  git clone https://github.com/signalwire/freeswitch.git -b v1.10 "$SRC_DIR/freeswitch"
-fi
-cd "$SRC_DIR/freeswitch"
-./bootstrap.sh -j
-
-# Disable mod_av (FFmpeg 6 incompatibility on Ubuntu 24.04) and optional mod_signalwire/mod_verto
-sed -i 's|^.*/mod_av$|#&|g' modules.conf || true
-sed -i 's|^applications/mod_signalwire|#applications/mod_signalwire|g' modules.conf || true
-sed -i 's|^endpoints/mod_verto|#endpoints/mod_verto|g' modules.conf || true
-
-./configure --prefix="$FS_PREFIX" CFLAGS="-Wno-error=deprecated-declarations" CXXFLAGS="-Wno-error=deprecated-declarations"
-make -j"$(nproc)"
-make install
-make cd-sounds-install cd-moh-install
 
 # 6. Dedicated freeswitch user + permissions + symlinks
 if ! id freeswitch >/dev/null 2>&1; then
@@ -102,7 +106,8 @@ if ! id freeswitch >/dev/null 2>&1; then
   useradd -r -g freeswitch -d "$FS_PREFIX" -s /usr/sbin/nologin freeswitch
 fi
 
-mkdir -p "$RECORDINGS_DIR"
+mkdir -p "$RECORDINGS_DIR" "$FS_PREFIX/log" "$FS_PREFIX/conf/autoload_configs" "$FS_PREFIX/conf/dialplan" "$FS_PREFIX/conf/sip_profiles/external"
+touch "$FS_PREFIX/log/freeswitch.log"
 chown -R freeswitch:freeswitch "$FS_PREFIX" "$RECORDINGS_DIR"
 
 ln -sf "$FS_PREFIX/bin/freeswitch" /usr/local/bin/freeswitch
