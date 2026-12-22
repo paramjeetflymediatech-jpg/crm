@@ -86,11 +86,12 @@ fi
 cd "$SRC_DIR/freeswitch"
 ./bootstrap.sh -j
 
-# Disable optional mod_signalwire/mod_verto if unneeded to prevent Ubuntu 24.04 header conflicts
+# Disable mod_av (FFmpeg 6 incompatibility on Ubuntu 24.04) and optional mod_signalwire/mod_verto
+sed -i 's|^.*/mod_av$|#&|g' modules.conf || true
 sed -i 's|^applications/mod_signalwire|#applications/mod_signalwire|g' modules.conf || true
 sed -i 's|^endpoints/mod_verto|#endpoints/mod_verto|g' modules.conf || true
 
-./configure --prefix="$FS_PREFIX"
+./configure --prefix="$FS_PREFIX" CFLAGS="-Wno-error=deprecated-declarations" CXXFLAGS="-Wno-error=deprecated-declarations"
 make -j"$(nproc)"
 make install
 make cd-sounds-install cd-moh-install
