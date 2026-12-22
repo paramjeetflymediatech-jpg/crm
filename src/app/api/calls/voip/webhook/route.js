@@ -4,7 +4,7 @@ const { Company, CallLog, Lead, LeadActivity, Notification, User } = require('@/
 const { getIo } = require('@/socket/socketServer');
 const {
   matchPhoneLast10,
-  verifyWebhookSecret,
+  verifyAnyWebhookSecret,
   normalizeCallStatus,
   persistVoipRecording
 } = require('@/lib/voip');
@@ -80,8 +80,8 @@ export async function POST(request) {
       return NextResponse.json({ error: 'VoIP tenant not found or disabled.' }, { status: 404 });
     }
 
-    // 3. Enforce per-company webhook secret
-    if (!verifyWebhookSecret(providedSecret, company.voip_webhook_secret)) {
+    // 3. Enforce per-company webhook secret OR shared server VOIP_WEBHOOK_SECRET
+    if (!verifyAnyWebhookSecret(providedSecret, company.voip_webhook_secret)) {
       return NextResponse.json({ error: 'Unauthorized: Invalid VoIP webhook secret.' }, { status: 401 });
     }
 

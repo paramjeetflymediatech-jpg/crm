@@ -4,7 +4,7 @@ const { Company, Lead, User } = require('@/models');
 const {
   matchPhoneLast10,
   normalizeDialNumber,
-  verifyWebhookSecret
+  verifyAnyWebhookSecret
 } = require('@/lib/voip');
 
 function buildBridgeEndpoint(dialTarget, trunkGateway = 'my_sip_trunk') {
@@ -51,7 +51,7 @@ export async function GET(request) {
       return NextResponse.json({ error: 'No VoIP company configured for this DID.' }, { status: 404 });
     }
 
-    if (!verifyWebhookSecret(providedSecret, company.voip_webhook_secret)) {
+    if (!verifyAnyWebhookSecret(providedSecret, company.voip_webhook_secret)) {
       if (format === 'bridge') return new NextResponse('', { status: 401 });
       return NextResponse.json({ error: 'Unauthorized: Invalid VoIP secret.' }, { status: 401 });
     }

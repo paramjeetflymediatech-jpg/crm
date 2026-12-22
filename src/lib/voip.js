@@ -41,6 +41,13 @@ function verifyWebhookSecret(provided, expected) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function verifyAnyWebhookSecret(provided, companySecret) {
+  if (verifyWebhookSecret(provided, companySecret)) return true;
+  const sharedSecret = String(process.env.VOIP_WEBHOOK_SECRET || '').trim();
+  if (sharedSecret && verifyWebhookSecret(provided, sharedSecret)) return true;
+  return false;
+}
+
 function normalizeCallStatus(rawStatus, hangupCause = '') {
   const s = `${rawStatus || ''} ${hangupCause || ''}`.trim().toLowerCase();
   if (!s) return 'initiated';
@@ -192,6 +199,7 @@ module.exports = {
   normalizeDialNumber,
   matchPhoneLast10,
   verifyWebhookSecret,
+  verifyAnyWebhookSecret,
   normalizeCallStatus,
   triggerVoipOriginate,
   persistVoipRecording
